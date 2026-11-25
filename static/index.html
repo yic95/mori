@@ -74,8 +74,41 @@
 </head>
 <body class="min-h-screen flex items-center justify-center p-2 sm:p-5">
 
+  <!-- Authentication gate -->
+  <section id="authGate" class="fixed inset-0 z-[100] flex items-center justify-center p-5 bg-[#f7f7f5]">
+    <div class="w-full max-w-sm bg-white border border-neutral-200 rounded-3xl p-7 shadow-sm">
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-lg font-semibold tracking-tight text-neutral-900">mori</span>
+        <span class="text-xs text-neutral-400">你的私人日記空間</span>
+      </div>
+      <h1 id="authTitle" class="text-xl font-semibold text-neutral-900 mt-5">登入 Mori</h1>
+      <p id="authDescription" class="text-sm text-neutral-500 mt-1">登入後繼續整理你的日常記憶。</p>
+      <form id="authForm" class="space-y-3 mt-6">
+        <div id="authNameWrap" class="hidden">
+          <label for="authName" class="block text-xs text-neutral-600 mb-1.5">顯示名稱</label>
+          <input id="authName" type="text" maxlength="60" autocomplete="name" class="w-full rounded-xl border border-neutral-200 px-3 py-2.5 text-sm outline-none focus:border-neutral-500" placeholder="怎麼稱呼你？">
+        </div>
+        <div>
+          <label for="authEmail" class="block text-xs text-neutral-600 mb-1.5">電子郵件</label>
+          <input id="authEmail" type="email" maxlength="254" required autocomplete="email" class="w-full rounded-xl border border-neutral-200 px-3 py-2.5 text-sm outline-none focus:border-neutral-500" placeholder="you@example.com">
+        </div>
+        <div>
+          <label for="authPassword" class="block text-xs text-neutral-600 mb-1.5">密碼</label>
+          <input id="authPassword" type="password" minlength="10" maxlength="256" required autocomplete="current-password" class="w-full rounded-xl border border-neutral-200 px-3 py-2.5 text-sm outline-none focus:border-neutral-500" placeholder="至少 10 個字元">
+        </div>
+        <p id="authError" class="hidden text-xs text-red-600" role="alert"></p>
+        <button id="authSubmit" type="submit" class="w-full rounded-xl bg-[#262626] text-white py-3 text-sm font-medium hover:bg-neutral-700 transition">登入</button>
+      </form>
+      <p class="text-center text-xs text-neutral-500 mt-5">
+        <span id="authSwitchText">還沒有帳號？</span>
+        <button id="authSwitch" type="button" class="font-semibold text-neutral-900 underline underline-offset-2">建立帳號</button>
+      </p>
+      <p class="text-[11px] leading-relaxed text-neutral-400 mt-5">密碼會以雜湊形式保存。請勿使用其他重要服務的密碼。</p>
+    </div>
+  </section>
+
   <!-- Pure Mori App Shell -->
-  <div class="mori-card w-full max-w-3xl h-[90vh] max-h-[820px] flex flex-col overflow-hidden relative">
+  <div id="moriAppShell" class="hidden mori-card w-full max-w-3xl h-[90vh] max-h-[820px] flex flex-col overflow-hidden relative">
 
     <!-- TOP BAR: Clean mori logo on left, minimal subtle date & profile icons on right -->
     <header class="px-6 py-4 border-b border-neutral-100 flex items-center justify-between shrink-0 bg-white">
@@ -96,6 +129,9 @@
           </svg>
           <span id="headerDateLabel">4月5日</span>
         </button>
+
+        <span id="authUserLabel" class="text-xs text-neutral-500 max-w-[100px] truncate"></span>
+        <button id="btnLogout" title="登出" class="text-xs px-2 py-1 rounded-full border border-neutral-200 hover:bg-neutral-50">登出</button>
 
         <!-- Sliders: Jumps to 我的 -->
         <button id="btnTopSettings" title="我的檔案與偏好" class="p-1.5 rounded-full hover:bg-neutral-100 hover:text-neutral-900 transition">
@@ -2022,10 +2058,91 @@
       showToast('已重置示範對話與筆記', '已還原示範資料。');
     });
 
-    // Initial render
+    // Initial render and authentication gate
     renderAll();
-    loadSavedChat();
-    loadChatMode();
+
+    let authMode = 'login';
+    function setAuthMode(mode) {
+      authMode = mode;
+      const registering = mode === 'register';
+      document.getElementById('authTitle').textContent = registering ? '建立 Mori 帳號' : '登入 Mori';
+      document.getElementById('authDescription').textContent = registering ? '建立帳號，開始保存自己的日常記憶。' : '登入後繼續整理你的日常記憶。';
+      document.getElementById('authNameWrap').classList.toggle('hidden', !registering);
+      document.getElementById('authName').required = registering;
+      document.getElementById('authPassword').autocomplete = registering ? 'new-password' : 'current-password';
+      document.getElementById('authPassword').minLength = registering ? 10 : 1;
+      document.getElementById('authSubmit').textContent = registering ? '註冊並登入' : '登入';
+      document.getElementById('authSwitchText').textContent = registering ? '已經有帳號？' : '還沒有帳號？';
+      document.getElementById('authSwitch').textContent = registering ? '返回登入' : '建立帳號';
+      document.getElementById('authError').classList.add('hidden');
+    }
+
+    async function initializeAuthenticatedApp(user) {
+      document.getElementById('authGate').classList.add('hidden');
+      document.getElementById('moriAppShell').classList.remove('hidden');
+      document.getElementById('authUserLabel').textContent = user.display_name || user.email;
+      await Promise.allSettled([loadSavedChat(), loadChatMode()]);
+    }
+
+    async function initializeAuthGate() {
+      try {
+        const response = await fetch('/api/auth/me', { cache: 'no-store', credentials: 'same-origin' });
+        const data = await response.json();
+        if (response.ok && data.authenticated) {
+          await initializeAuthenticatedApp(data.user);
+        } else {
+          document.getElementById('authGate').classList.remove('hidden');
+          document.getElementById('moriAppShell').classList.add('hidden');
+        }
+      } catch (_) {
+        document.getElementById('authError').textContent = '目前無法連線到伺服器，請重新整理頁面。';
+        document.getElementById('authError').classList.remove('hidden');
+      }
+    }
+
+    document.getElementById('authSwitch').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'register' : 'login'));
+    document.getElementById('authForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const errorEl = document.getElementById('authError');
+      const submit = document.getElementById('authSubmit');
+      errorEl.classList.add('hidden');
+      submit.disabled = true;
+      submit.textContent = '處理中…';
+      const registering = authMode === 'register';
+      const payload = {
+        email: document.getElementById('authEmail').value.trim(),
+        password: document.getElementById('authPassword').value
+      };
+      if (registering) payload.display_name = document.getElementById('authName').value.trim();
+      try {
+        const response = await fetch(registering ? '/api/auth/register' : '/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || '登入或註冊失敗。');
+        await initializeAuthenticatedApp(data.user);
+      } catch (error) {
+        errorEl.textContent = error.message || '發生錯誤，請稍後再試。';
+        errorEl.classList.remove('hidden');
+      } finally {
+        submit.disabled = false;
+        submit.textContent = registering ? '註冊並登入' : '登入';
+      }
+    });
+
+    document.getElementById('btnLogout').addEventListener('click', async () => {
+      try {
+        await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+      } finally {
+        window.location.reload();
+      }
+    });
+
+    setAuthMode('login');
+    initializeAuthGate();
   </script>
 </body>
 </html>

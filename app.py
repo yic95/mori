@@ -18,6 +18,7 @@
 
 import json
 import argparse
+from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
@@ -28,6 +29,8 @@ from backend.model_router import ModelRouter
 from backend.database import CHAT_SCHEMA_SQL, init_db, export_snapshot, get_connection
 from backend.retrieval import hybrid_search
 from backend.services import import_case_to_db, create_correction_preview, confirm_correction_commit
+from backend.auth import (init_auth_db, register_user, create_session, get_user_for_token,
+                          delete_session, user_database_paths, SESSION_DAYS)
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = str(ROOT / "data" / "mori.db")
@@ -35,6 +38,32 @@ CHAT_DB_PATH = str(ROOT / "data" / "chat.db")
 
 
 class MoriRequestHandler(BaseHTTPRequestHandler):
+    def _session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+            morsel = cookie.get("mori_session")
+            return morsel.value if morsel else None
+        except Exception:
+            return None
+
+    def _current_user(self):
+        return get_user_for_token(self._session_token())
+
+    def _require_user(self):
+        user = self._current_user()
+        if not user:
+            self._send_json({"status": "error", "message": "請先登入。", "code": "AUTH_REQUIRED"}, status=401)
+            return None
+        return user
+
+    def _user_db_paths(self, user):
+        return user_database_paths(ROOT, user["id"])
+
+    def _set_session_cookie(self, token, expires_at):
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        self.send_header("Set-Cookie", f"mori_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_DAYS * 86400}{secure}")
+
     def _send_json(self, data: dict, status: int = 200):
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
@@ -54,13 +83,25 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(html_bytes)
             return
 
+        if parsed.path == "/api/auth/me":
+            user = self._current_user()
+            self._send_json({"status": "ok", "authenticated": bool(user), "user": user})
+            return
+
+        user = self._require_user()
+        if not user:
+            return
+        db_path, chat_db_path = self._user_db_paths(user)
+        init_db(chat_db_path, schema=CHAT_SCHEMA_SQL)
+        init_db(db_path)
+
         if parsed.path == "/api/snapshot":
-            snap = export_snapshot(DB_PATH)
+            snap = export_snapshot(db_path)
             self._send_json({"status": "ok", "tables": snap})
             return
 
         if parsed.path == "/api/chat/messages":
-            self._send_json({"status": "ok", "messages": load_messages(CHAT_DB_PATH)})
+            self._send_json({"status": "ok", "messages": load_messages(chat_db_path)})
             return
 
         if parsed.path == "/api/chat/status":
@@ -82,6 +123,47 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("請傳送 JSON 物件。")
 
+            if parsed.path == "/api/auth/register":
+                register_user(payload.get("email", ""), payload.get("display_name", ""), payload.get("password", ""))
+                user, token, expires_at = create_session(payload.get("email", ""), payload.get("password", ""))
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self._set_session_cookie(token, expires_at)
+                body = json.dumps({"status": "ok", "user": user}, ensure_ascii=False).encode("utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/api/auth/login":
+                user, token, expires_at = create_session(payload.get("email", ""), payload.get("password", ""))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self._set_session_cookie(token, expires_at)
+                body = json.dumps({"status": "ok", "user": user}, ensure_ascii=False).encode("utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/api/auth/logout":
+                delete_session(self._session_token())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", "mori_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+                body = json.dumps({"status": "ok"}, ensure_ascii=False).encode("utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            user = self._require_user()
+            if not user:
+                return
+            db_path, chat_db_path = self._user_db_paths(user)
+            init_db(chat_db_path, schema=CHAT_SCHEMA_SQL)
+            init_db(db_path)
+
             if parsed.path == "/api/chat/config":
                 provider = payload.get("provider", "")
                 model = payload.get("model")
@@ -94,7 +176,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"status": "error", "message": "請使用 application/json。"}, status=415)
                     return
                 messages = save_chat_turn(
-                    CHAT_DB_PATH, payload.get("text"), payload.get("request_id"),
+                    chat_db_path, payload.get("text"), payload.get("request_id"),
                     reply_generator=self.server.reply_generator,
                 )
                 self._send_json({"status": "ok", "messages": messages})
@@ -113,7 +195,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                     target = next((c for c in all_cases if c["case_id"] == payload["case_id"]), all_cases[0])
                 else:
                     target = payload
-                res = import_case_to_db(DB_PATH, target, clear_existing=True)
+                res = import_case_to_db(db_path, target, clear_existing=True)
                 self._send_json(res)
                 return
 
@@ -121,7 +203,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 text = payload.get("text", "")
                 mode = payload.get("mode", "current")
                 query_date = payload.get("query_date", "2026-04-05")
-                hits = hybrid_search(DB_PATH, text, mode=mode, query_date=query_date)
+                hits = hybrid_search(db_path, text, mode=mode, query_date=query_date)
                 valid_hits = [h for h in hits if h["eligible"]]
                 top_val = valid_hits[0]["value"] if valid_hits else "目前無相符紀錄"
                 self._send_json({
@@ -133,7 +215,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/corrections/preview":
                 draft = create_correction_preview(
-                    db_path=DB_PATH,
+                    db_path=db_path,
                     claim_id=payload["claim_id"],
                     correction_text=payload["correction_text"],
                     valid_from=payload.get("valid_from"),
@@ -145,7 +227,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/corrections/confirm":
                 res = confirm_correction_commit(
-                    db_path=DB_PATH,
+                    db_path=db_path,
                     preview_id=payload["preview_id"],
                     request_id=payload.get("request_id"),
                     simulate_failure_step=payload.get("simulate_failure_step")
@@ -177,6 +259,7 @@ def main():
                         help="Gemini 等待秒數，超時後切換本地模型（預設 10 秒）")
     args = parser.parse_args()
 
+    init_auth_db()
     init_db(CHAT_DB_PATH, schema=CHAT_SCHEMA_SQL)
     init_db(DB_PATH)
     # 若資料庫為空，預設載入第一組情境

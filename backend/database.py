@@ -20,29 +20,7 @@ import hashlib
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
-USER_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    password_hash TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    is_active INTEGER NOT NULL DEFAULT 1
-        CHECK(is_active IN (0, 1))
-);
-"""
-
-SESSION_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-"""
-
+# 聊天資料表不包含 users
 CHAT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
@@ -55,11 +33,12 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
     text TEXT NOT NULL,
     sent_at TEXT NOT NULL,
-    FOREIGN KEY (session_id) REFERENCES conversations(id) ON DELETE CASCADE
+    FOREIGN KEY (session_id) REFERENCES conversations(id)
+        ON DELETE CASCADE
 );
 """
 
-SCHEMA_SQL = USER_SCHEMA_SQL + SESSION_SCHEMA_SQL + CHAT_SCHEMA_SQL + """
+SCHEMA_SQL = CHAT_SCHEMA_SQL + """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
     logical_id TEXT NOT NULL,
@@ -158,67 +137,6 @@ USER_OWNED_TABLES = [
     "memory_recurrences",
 ]
 
-
-def migrate_user_schema(conn):
-    """
-    多使用者資料庫遷移：
-    1. 建立 legacy 使用者
-    2. 為所有既有資料表加入 user_id
-    3. 建立 user_id 索引
-    4. 保留原有資料
-    """
-
-    # 建立舊資料的歸屬帳號
-    conn.execute("""
-        INSERT OR IGNORE INTO users (
-            id,
-            email,
-            password_hash,
-            display_name,
-            created_at,
-            is_active
-        )
-        VALUES (
-            'legacy',
-            'legacy@local.invalid',
-            '!DISABLED!',
-            '舊版資料',
-            datetime('now'),
-            0
-        )
-    """)
-
-    existing_tables = {
-        row["name"]
-        for row in conn.execute("""
-            SELECT name FROM sqlite_master
-            WHERE type = 'table'
-        """).fetchall()
-    }
-
-    for table in USER_OWNED_TABLES:
-        if table not in existing_tables:
-            continue
-
-        columns = {
-            row["name"]
-            for row in conn.execute(
-                f"PRAGMA table_info({table})"
-            ).fetchall()
-        }
-
-        if "user_id" not in columns:
-            conn.execute(f"""
-                ALTER TABLE {table}
-                ADD COLUMN user_id TEXT NOT NULL DEFAULT 'legacy'
-            """)
-
-        conn.execute(f"""
-            CREATE INDEX IF NOT EXISTS idx_{table}_user_id
-            ON {table}(user_id)
-        """)
-
-
 def get_connection(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -230,7 +148,6 @@ def init_db(db_path: str, *, schema: str = SCHEMA_SQL) -> None:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with get_connection(db_path) as conn:
         conn.executescript(schema)
-        migrate_user_schema(conn)
         conn.commit()
 
 
