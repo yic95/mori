@@ -138,13 +138,48 @@
             </div>
           </div>
 
-          <button id="btnMoreChatMenu" title="對話選項" class="text-neutral-400 hover:text-neutral-700 p-1.5 rounded-full hover:bg-neutral-50 transition">
+          <div class="flex items-center gap-2">
+            <button id="btnModelSettings" title="切換 AI 模型" class="text-xs px-3 py-1.5 rounded-full border border-neutral-200 text-neutral-600 hover:bg-neutral-50 transition">模型設定</button>
+            <button id="btnMoreChatMenu" title="對話選項" class="text-neutral-400 hover:text-neutral-700 p-1.5 rounded-full hover:bg-neutral-50 transition">
             <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>
             </svg>
-          </button>
+            </button>
+          </div>
         </div>
       </div>
+
+      <!-- LLM provider/model settings -->
+      <section id="modelSettingsPanel" class="hidden mx-8 sm:mx-14 mb-3 p-4 rounded-2xl border border-neutral-200 bg-neutral-50">
+        <div class="flex items-start justify-between gap-3 mb-3">
+          <div>
+            <h2 class="text-sm font-semibold text-neutral-800">AI 模型設定</h2>
+            <p class="text-xs text-neutral-500 mt-1">選擇雲端或本地模型；API Key 僅由後端環境變數讀取。選用 Gemini 時，若發生錯誤或 20 秒未回覆，會自動改用本地 Qwen3-4B。</p>
+          </div>
+          <button id="btnCloseModelSettings" class="text-neutral-400 hover:text-neutral-800" aria-label="關閉">✕</button>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="text-xs text-neutral-600 space-y-1">
+            <span class="block font-medium">模型供應商</span>
+            <select id="chatProviderSelect" class="w-full rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-800">
+              <option value="ollama">本地模型 · Ollama</option>
+              <option value="gemini">雲端模型 · Gemini</option>
+              <option value="mock">Mock · 固定回覆</option>
+            </select>
+          </label>
+          <label class="text-xs text-neutral-600 space-y-1">
+            <span class="block font-medium">模型名稱</span>
+            <input id="chatModelInput" class="w-full rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-800" value="qwen3:4b" placeholder="例如 qwen3:4b">
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 mt-3">
+          <p id="modelConnectionStatus" class="text-xs text-neutral-500">本地模型需先啟動 Ollama。</p>
+          <div class="flex gap-2">
+            <button id="btnRefreshModels" class="text-xs px-3 py-2 rounded-full border border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-100">檢查模型</button>
+            <button id="btnApplyModel" class="text-xs px-4 py-2 rounded-full bg-neutral-900 text-white hover:bg-neutral-700">套用模型</button>
+          </div>
+        </div>
+      </section>
 
       <!-- Context Banner when user right-clicks highlighted text in Note to "聊天更正" -->
       <div id="chatCorrectionBanner" class="hidden mx-8 sm:mx-14 mb-2 px-4 py-2.5 rounded-2xl bg-neutral-100 border border-neutral-200 flex items-center justify-between gap-2 text-xs">
@@ -822,6 +857,7 @@
     let sendingChat = false;
     let chatStatusMessage = '';
     let liveChatMode = 'mock';
+    let liveModelName = '固定回覆';
     let pendingChatRequest = null;
     const chatDrafts = { saved: '', demo: '' };
     const chatDayFormat = new Intl.DateTimeFormat('zh-TW', {
@@ -903,8 +939,9 @@
       const savedMode = chatMode === 'saved';
       const messages = savedMode ? savedMessages : appState.messages;
       document.getElementById('btnToggleDatePop').classList.toggle('hidden', savedMode);
+      const providerLabel = liveChatMode === 'ollama' ? '本地模型' : liveChatMode === 'gemini' ? '雲端模型' : '固定回覆';
       document.getElementById('chatModeLabel').textContent = savedMode
-        ? (liveChatMode === 'gemini' ? '本機聊天 · Gemini AI' : '本機聊天 · 固定回覆')
+        ? `${providerLabel} · ${liveModelName}`
         : appState.title + ' · 示範';
       document.getElementById('btnSwitchChatMode').textContent = savedMode ? '試用示範對話' : '回到本機聊天';
       document.getElementById('demoPrompts').classList.toggle('hidden', savedMode);
@@ -1574,12 +1611,64 @@
         const response = await fetch('/api/chat/status', { cache: 'no-store' });
         if (response.ok) {
           const config = await response.json();
-          liveChatMode = config.mode === 'gemini' ? 'gemini' : 'mock';
+          liveChatMode = config.provider || config.mode || 'mock';
+          liveModelName = config.model || (liveChatMode === 'mock' ? '固定回覆' : '');
+          document.getElementById('chatProviderSelect').value = liveChatMode;
+          document.getElementById('chatModelInput').value = liveModelName;
         }
       } catch (_) {
         // 舊版後端沒有狀態端點時，仍可正常顯示聊天。
       }
       renderChatPage();
+    }
+
+    async function refreshModelAvailability() {
+      const status = document.getElementById('modelConnectionStatus');
+      status.textContent = '正在檢查模型服務…';
+      try {
+        const response = await fetch('/api/chat/models', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || '檢查失敗');
+        const localNames = data.ollama || [];
+        status.textContent = data.ollama_online
+          ? (localNames.length ? `Ollama 已連線：${localNames.join('、')}` : 'Ollama 已連線，但尚未下載模型。')
+          : '尚未連線 Ollama。請先啟動服務並下載模型。';
+        if (document.getElementById('chatProviderSelect').value === 'ollama' && localNames.length) {
+          const current = document.getElementById('chatModelInput').value.trim();
+          if (!current || !localNames.includes(current)) document.getElementById('chatModelInput').value = localNames[0];
+        }
+      } catch (error) {
+        status.textContent = error.message || '無法檢查模型服務。';
+      }
+    }
+
+    async function applyChatModel() {
+      const provider = document.getElementById('chatProviderSelect').value;
+      const model = document.getElementById('chatModelInput').value.trim();
+      const status = document.getElementById('modelConnectionStatus');
+      if (provider !== 'mock' && !model) {
+        status.textContent = '請輸入模型名稱。';
+        return;
+      }
+      status.textContent = '正在套用模型…';
+      try {
+        const response = await fetch('/api/chat/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider, model })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || '模型設定失敗');
+        liveChatMode = data.provider;
+        liveModelName = data.model || '固定回覆';
+        status.textContent = liveChatMode === 'gemini'
+          ? `已切換至 ${liveModelName}。若 Gemini 發生錯誤或超過 20 秒，將自動改用本地 Qwen3-4B。`
+          : `已切換至 ${liveModelName}。新訊息將使用此模型。`;
+        renderChatPage();
+        showToast('模型已切換', `${liveChatMode === 'ollama' ? '本地' : liveChatMode === 'gemini' ? '雲端' : 'Mock'} · ${liveModelName}`);
+      } catch (error) {
+        status.textContent = error.message || '模型設定失敗。';
+      }
     }
 
     async function loadSavedChat() {
@@ -1602,7 +1691,7 @@
         pendingChatRequest = { text, request_id: crypto.randomUUID() };
       }
       sendingChat = true;
-      chatStatusMessage = liveChatMode === 'gemini' ? 'Mori 正在思考並回覆…' : '正在儲存…';
+      chatStatusMessage = liveChatMode === 'mock' ? '正在儲存…' : `Mori 正在使用 ${liveModelName} 回覆…`;
       renderChatPage();
       try {
         const newMessages = await requestChatMessages({
@@ -1825,6 +1914,23 @@
 
     document.getElementById('btnMoreChatMenu').addEventListener('click', () => {
       document.getElementById('quickPromptPopover').classList.toggle('hidden');
+    });
+
+    document.getElementById('btnModelSettings').addEventListener('click', () => {
+      document.getElementById('modelSettingsPanel').classList.toggle('hidden');
+      refreshModelAvailability();
+    });
+    document.getElementById('btnCloseModelSettings').addEventListener('click', () => {
+      document.getElementById('modelSettingsPanel').classList.add('hidden');
+    });
+    document.getElementById('btnRefreshModels').addEventListener('click', refreshModelAvailability);
+    document.getElementById('btnApplyModel').addEventListener('click', applyChatModel);
+    document.getElementById('chatProviderSelect').addEventListener('change', (event) => {
+      const defaults = { ollama: 'qwen3:4b', gemini: 'gemini-3.8-flash', mock: 'mock' };
+      document.getElementById('chatModelInput').value = defaults[event.target.value];
+      document.getElementById('modelConnectionStatus').textContent = event.target.value === 'ollama'
+        ? '請確認 Ollama 已啟動，且已下載指定模型。'
+        : event.target.value === 'gemini' ? 'Gemini 需要在後端設定 GEMINI_API_KEY；錯誤或超過 20 秒會自動切換本地 Qwen3-4B。' : 'Mock 模式不會呼叫 LLM。';
     });
 
     document.getElementById('btnSwitchChatMode').addEventListener('click', () => {

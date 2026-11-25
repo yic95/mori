@@ -19,11 +19,12 @@
 import json
 import argparse
 from pathlib import Path
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
 from backend.chat import load_messages, save_chat_turn
-from backend.gemini_chat import GeminiChat, GeminiChatError
+from backend.gemini_chat import GeminiChatError
+from backend.model_router import ModelRouter
 from backend.database import CHAT_SCHEMA_SQL, init_db, export_snapshot, get_connection
 from backend.retrieval import hybrid_search
 from backend.services import import_case_to_db, create_correction_preview, confirm_correction_commit
@@ -63,11 +64,11 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/chat/status":
-            self._send_json({
-                "status": "ok",
-                "mode": self.server.chat_mode,
-                "model": self.server.model_name if self.server.chat_mode == "gemini" else None,
-            })
+            self._send_json({"status": "ok", **self.server.model_router.status()})
+            return
+
+        if parsed.path == "/api/chat/models":
+            self._send_json({"status": "ok", **self.server.model_router.available_models()})
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -80,6 +81,13 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             payload = json.loads(raw_body or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("請傳送 JSON 物件。")
+
+            if parsed.path == "/api/chat/config":
+                provider = payload.get("provider", "")
+                model = payload.get("model")
+                self.server.model_router.configure(provider, model)
+                self._send_json({"status": "ok", **self.server.model_router.status()})
+                return
 
             if parsed.path == "/api/chat/messages":
                 if self.headers.get_content_type() != "application/json":
@@ -157,16 +165,17 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="啟動 Mori 單一 Python 後端伺服器")
     parser.add_argument("--port", type=int, default=8000, help="監聽埠號 (預設 8000)")
-    parser.add_argument("--chat-mode", choices=("mock", "gemini"), default="mock",
-                        help="聊天模式：mock 固定回覆；gemini 真正呼叫 API（預設 mock，避免意外使用額度）")
+    parser.add_argument("--chat-mode", choices=("mock", "gemini", "ollama"), default="mock",
+                        help="預設聊天供應商：mock、gemini 或 ollama")
     parser.add_argument("--gemini-model", default="gemini-3.8-flash",
-                        help="Gemini 模型名稱；可以依 AI Studio 免費額度與可用模型調整")
+                        help="Gemini 預設模型名稱")
+    parser.add_argument("--ollama-model", default="qwen3:4b-instruct",
+                        help="Ollama 預設本地模型名稱")
+    parser.add_argument("--fallback-ollama-model", default="qwen3:4b-instruct",
+                        help="Gemini 失敗或逾時時使用的本地備援模型")
+    parser.add_argument("--gemini-timeout", type=float, default=10.0,
+                        help="Gemini 等待秒數，超時後切換本地模型（預設 10 秒）")
     args = parser.parse_args()
-
-    try:
-        gemini = GeminiChat(args.gemini_model) if args.chat_mode == "gemini" else None
-    except GeminiChatError as exc:
-        parser.error(str(exc))
 
     init_db(CHAT_DB_PATH, schema=CHAT_SCHEMA_SQL)
     init_db(DB_PATH)
@@ -179,12 +188,17 @@ def main():
             cases = json.loads(formal_file.read_text(encoding="utf-8"))
             import_case_to_db(DB_PATH, cases[0], clear_existing=True)
 
-    server = HTTPServer(("127.0.0.1", args.port), MoriRequestHandler)
-    server.chat_mode = args.chat_mode
-    server.model_name = args.gemini_model if gemini else None
-    server.reply_generator = gemini.generate if gemini else None
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), MoriRequestHandler)
+    initial_model = args.ollama_model if args.chat_mode == "ollama" else args.gemini_model if args.chat_mode == "gemini" else "mock"
+    server.model_router = ModelRouter(
+        args.chat_mode,
+        initial_model,
+        fallback_ollama_model=args.fallback_ollama_model,
+        gemini_timeout_seconds=args.gemini_timeout,
+    )
+    server.reply_generator = server.model_router.generate
     print(f"Mori 伺服器已啟動：http://127.0.0.1:{args.port}")
-    print(f"聊天模式：{args.chat_mode}" + (f"（{args.gemini_model}）" if gemini else "（不呼叫外部 API）"))
+    print(f"聊天供應商：{args.chat_mode}（{initial_model}）")
     server.serve_forever()
 
 

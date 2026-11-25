@@ -221,3 +221,57 @@ Mori 已經完成：
 **聊天 → AI 資訊擷取 → 長期記憶 → 日記整理 → 記憶修正與同步**
 
 目前最優先開發的是「AI 結構化資訊擷取」，這會成為後續長期記憶、跨對話整理及日記自動生成的基礎。
+
+
+## LLM Chat：雲端／本地模型切換（新增）
+
+聊天頁右上方的「模型設定」可在執行期間切換模型供應商：
+
+- **本地 Ollama**：預設 `qwen3:4b`。先安裝並啟動 Ollama，再執行 `ollama pull qwen3:4b`。
+- **雲端 Gemini**：在啟動 Mori 的同一個終端機設定 `GEMINI_API_KEY`。
+- **Mock**：不呼叫模型，供介面與聊天儲存測試。
+
+### Fedora／Linux 本地模型準備
+
+```bash
+ollama serve
+# 另一個終端機
+ollama pull qwen3:4b
+```
+
+Mori 預設連線 `http://127.0.0.1:11434` 的 Ollama API。若尚未啟動 Ollama，模型設定面板會顯示無法連線。
+
+### 啟動 Mori
+
+```bash
+python3 app.py --port 8000
+```
+
+開啟 `http://127.0.0.1:8000`，點選聊天頁右上方「模型設定」，選擇供應商、確認模型名稱後按「套用模型」。設定目前只在 Mori 程序執行期間有效，重新啟動後會回到啟動參數指定的預設值。
+
+也可以用啟動參數指定預設模型：
+
+```bash
+python3 app.py --chat-mode ollama --ollama-model qwen3:4b
+python3 app.py --chat-mode gemini --gemini-model gemini-3.8-flash
+```
+
+Gemini API Key 僅由後端環境變數讀取，不會傳到瀏覽器。Ollama 使用本機 HTTP API；Qwen3 請求會附加 `/no_think`，並設定 `think: false`（依 Ollama 版本而定）。
+
+### Gemini 自動切換本地備援
+
+選擇 Gemini 作為主要聊天模型時，Mori 會先等待 Gemini 最多 20 秒：
+
+- Gemini 正常回覆：直接使用 Gemini 回覆。
+- Gemini API 發生錯誤（例如金鑰、配額、網路或模型錯誤）：改用 Ollama 本地模型。
+- Gemini 超過 20 秒仍未回覆：改用 Ollama 本地模型。
+- 預設備援模型為 `qwen3:4b`；請先啟動 Ollama 並下載該模型。
+
+可透過啟動參數調整等待時間及備援模型：
+
+```bash
+python3 app.py --chat-mode gemini --gemini-model gemini-3.8-flash \
+  --gemini-timeout 20 --fallback-ollama-model qwen3:4b
+```
+
+注意：Gemini SDK 的同步請求在本地等待逾時後無法保證被遠端取消；Mori 會停止等待其結果並啟動本地備援。原 Gemini 請求可能仍在背景完成，其回覆會被忽略。若本地 Ollama 也無法使用，聊天會回傳錯誤而不會假裝已成功。自動切換資訊會附在該次回覆開頭。
