@@ -98,6 +98,10 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "ok", "messages": load_messages(db_path, user["id"])})
             return
 
+        if parsed.path == "/api/tools":
+            self._send_json({"status": "ok", "tools": MEMORY_TOOL_DEFINITIONS})
+            return
+
         if parsed.path == "/api/chat/status":
             self._send_json({"status": "ok", **self.server.model_router.status()})
             return
@@ -161,6 +165,13 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 model = payload.get("model")
                 self.server.model_router.configure(provider, model)
                 self._send_json({"status": "ok", **self.server.model_router.status()})
+                return
+
+            if parsed.path == "/api/tools/execute":
+                name = payload.get("name")
+                arguments = payload.get("arguments", {})
+                result = execute_agent_tool(db_path, user["id"], name, arguments)
+                self._send_json(result)
                 return
 
             if parsed.path == "/api/chat/messages":

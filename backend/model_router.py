@@ -14,7 +14,7 @@ from .gemini_chat import GeminiChat, GeminiChatError, SYSTEM_INSTRUCTION
 class ModelRouter:
     def __init__(self, provider: str = "mock", model: str | None = None,
                  ollama_url: str = "http://127.0.0.1:11434",
-                 fallback_ollama_model: str = "qwen3:4b",
+                 fallback_ollama_model: str = "qwen3:4b-instruct",
                  gemini_timeout_seconds: float = 20.0):
         self.provider = provider
         self.model = model or ("qwen3:4b-instruct" if provider == "ollama" else "gemini-3.8-flash")
@@ -118,8 +118,7 @@ class ModelRouter:
         return "Gemini 未能正常回覆"
 
     def _generate_ollama(self, history: list[dict], user_text: str, model: str | None = None) -> str:
-        # Qwen3 使用 /no_think，避免一般聊天不必要的長篇思考輸出。
-        system = SYSTEM_INSTRUCTION + "\n一般聊天請直接回答，不要輸出內部推理過程；答案以繁體中文為主。"
+        system = SYSTEM_INSTRUCTION
         messages = [{"role": "system", "content": system}]
         for item in history[-12:]:
             role = item.get("role")

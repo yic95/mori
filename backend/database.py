@@ -473,6 +473,50 @@ def db_save_chat_turn(db_path: str | None, user_id: str, session_id: str,
         return messages
 
 
+
+
+def db_store_memory(db_path: str | None, user_id: str, memory: dict,
+                    search_record: dict) -> dict:
+    """以單一交易寫入一筆使用者記憶及其搜尋索引。"""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            user = conn.execute(
+                "SELECT id FROM users WHERE id = ? AND is_active = 1",
+                (user_id,),
+            ).fetchone()
+            if not user:
+                raise ValueError("使用者不存在或帳號已停用。")
+            conn.execute(
+                """INSERT INTO memories (
+                   id, user_id, logical_id, version, topic_id, subject_id,
+                   event_id, relation, value, modality, status, valid_from,
+                   valid_to, recorded_at
+                   ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'current', ?, NULL, ?)""",
+                (memory["id"], user_id, memory["logical_id"], memory["topic_id"],
+                 memory["subject_id"], memory["event_id"], memory["relation"],
+                 memory["value"], memory["modality"], memory["valid_from"],
+                 memory["recorded_at"]),
+            )
+            conn.execute(
+                """INSERT INTO memory_search (
+                   user_id, memory_id, search_text, text_hash, tokens_json,
+                   vector_json, embedding_model, dimension, prep_version
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, memory["id"], search_record["search_text"],
+                 search_record["text_hash"], search_record["tokens_json"],
+                 search_record["vector_json"], search_record["embedding_model"],
+                 search_record["dimension"], search_record["prep_version"]),
+            )
+            conn.commit()
+            return {**memory, "user_id": user_id, "version": 1,
+                    "status": "current", "valid_to": None}
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def db_fetch_memory_search_rows(db_path: str | None, user_id: str):
     with get_connection(db_path) as conn:
         rows = conn.execute(

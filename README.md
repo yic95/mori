@@ -275,3 +275,26 @@ python3 app.py --chat-mode gemini --gemini-model gemini-3.8-flash \
 ```
 
 注意：Gemini SDK 的同步請求在本地等待逾時後無法保證被遠端取消；Mori 會停止等待其結果並啟動本地備援。原 Gemini 請求可能仍在背景完成，其回覆會被忽略。若本地 Ollama 也無法使用，聊天會回傳錯誤而不會假裝已成功。自動切換資訊會附在該次回覆開頭。
+
+
+## 代理工具（記憶、日期、節日與計算機）
+
+工具定義集中於 `backend/agent_tools.py`，所有工具都可透過登入後的 API 執行：
+
+- `GET /api/tools`：取得工具名稱、說明及 JSON 參數結構。
+- `POST /api/tools/execute`：執行工具，JSON 格式為 `{"name":"calculate","arguments":{"expression":"(12+8)*3"}}`。
+
+目前提供：
+- `search_memories`：依目前使用者搜尋長期記憶。
+- `write_memory`：將記憶寫入目前使用者的資料範圍。
+- `get_date_info`：查詢日期、星期、週數及距離今天的天數；預設時區為 `Asia/Taipei`。
+- `search_holidays`：查詢台灣（預設）或其他支援國家的節日資料，可指定年份、日期範圍及名稱關鍵字。
+- `calculate`：安全計算基本數學算式，不使用 `eval`，不接受變數、函式呼叫或任意程式碼。
+
+安裝節日資料套件：
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+工具 API 需要先登入。使用者 ID 由後端 Session 決定，不能由請求參數指定，避免跨帳號讀寫記憶。
