@@ -1,2 +1,4 @@
 # 台灣及其他國家的國定假日資料
 holidays>=0.60
+# OpenAI-compatible Chat Completions：Ollama、Gemini、OpenAI 共用
+openai>=1.50.0

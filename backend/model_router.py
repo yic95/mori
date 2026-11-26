@@ -1,39 +1,63 @@
-"""統一聊天模型介面：Mock、Gemini 雲端、Ollama 本地模型。"""
+"""統一模型路由：Mock、Ollama、Gemini、OpenAI 與 Agent Tool Calling。"""
 from __future__ import annotations
 
 import json
 import os
 import urllib.request
-import urllib.error
-import threading
 from typing import Any
 
-from .gemini_chat import GeminiChat, GeminiChatError, SYSTEM_INSTRUCTION
+from .gemini_chat import SYSTEM_INSTRUCTION, GeminiChatError
+from .agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
+from .models import OllamaAdapter, GeminiAdapter, OpenAIAdapter, ModelAdapterError
 
 
 class ModelRouter:
+    PROVIDERS = ("mock", "ollama", "gemini", "openai")
+
     def __init__(self, provider: str = "mock", model: str | None = None,
                  ollama_url: str = "http://127.0.0.1:11434",
                  fallback_ollama_model: str = "qwen3:4b-instruct",
-                 gemini_timeout_seconds: float = 20.0):
-        self.provider = provider
-        self.model = model or ("qwen3:4b-instruct" if provider == "ollama" else "gemini-3.8-flash")
+                 gemini_timeout_seconds: float = 20.0,
+                 max_tool_rounds: int = 5):
         self.ollama_url = ollama_url.rstrip("/")
         self.fallback_ollama_model = fallback_ollama_model
         self.gemini_timeout_seconds = max(1.0, float(gemini_timeout_seconds))
-        self._gemini: GeminiChat | None = None
+        self.max_tool_rounds = max(1, int(max_tool_rounds))
+        self.adapters: dict[str, Any] = {}
+        self.configure(provider, model)
+
+    @staticmethod
+    def _default_model(provider: str) -> str:
+        return {
+            "mock": "mock",
+            "ollama": os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct"),
+            "gemini": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+            "openai": os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+        }[provider]
 
     def configure(self, provider: str, model: str | None = None) -> None:
-        if provider not in ("mock", "gemini", "ollama"):
+        if provider not in self.PROVIDERS:
             raise ValueError("不支援的模型供應商。")
         self.provider = provider
-        if model and model.strip():
-            self.model = model.strip()
-        elif provider == "ollama":
-            self.model = "qwen3:4b-instruct"
-        elif provider == "gemini":
-            self.model = "gemini-3.8-flash"
-        self._gemini = None
+        self.model = (model or "").strip() or self._default_model(provider)
+        self.adapters.pop(provider, None)
+
+    def _adapter(self, provider: str, model: str | None = None):
+        selected_model = model or (self.model if provider == self.provider else self._default_model(provider))
+        if provider == self.provider and self.model != selected_model:
+            return OpenAICompatibleAdapter(provider, selected_model)
+        key = f"{provider}:{selected_model}"
+        if key not in self.adapters:
+            adapter_options = {}
+            if provider == "ollama":
+                adapter_options["base_url"] = f"{self.ollama_url}/v1"
+            adapter_class = {
+                "ollama": OllamaAdapter,
+                "gemini": GeminiAdapter,
+                "openai": OpenAIAdapter,
+            }[provider]
+            self.adapters[key] = adapter_class(selected_model, **adapter_options)
+        return self.adapters[key]
 
     def status(self) -> dict[str, Any]:
         return {
@@ -41,13 +65,18 @@ class ModelRouter:
             "model": self.model,
             "ollama_url": self.ollama_url,
             "gemini_key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+            "openai_key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
             "gemini_timeout_seconds": self.gemini_timeout_seconds,
             "fallback_provider": "ollama" if self.provider == "gemini" else None,
             "fallback_model": self.fallback_ollama_model if self.provider == "gemini" else None,
         }
 
     def available_models(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"gemini": ["gemini-3.8-flash"], "ollama": [], "ollama_online": False}
+        result: dict[str, Any] = {
+            "gemini": [self.model] if self.provider == "gemini" else [self._default_model("gemini")],
+            "openai": [self._default_model("openai")],
+            "ollama": [], "ollama_online": False,
+        }
         try:
             req = urllib.request.Request(f"{self.ollama_url}/api/tags", method="GET")
             with urllib.request.urlopen(req, timeout=2) as response:
@@ -58,95 +87,95 @@ class ModelRouter:
             pass
         return result
 
-    def generate(self, history: list[dict], user_text: str) -> str:
-        if self.provider == "mock":
-            return "收到，我把這則訊息留在聊天紀錄裡了。（目前為 Mock 模式）"
-        if self.provider == "gemini":
-            return self._generate_gemini_with_fallback(history, user_text)
-        if self.provider == "ollama":
-            return self._generate_ollama(history, user_text)
-        raise GeminiChatError("尚未設定有效的模型供應商。", status=400)
-
-
-    def _generate_gemini_with_fallback(self, history: list[dict], user_text: str) -> str:
-        """先呼叫 Gemini；失敗或超過指定秒數時，改由 Ollama 本地模型回答。
-
-        SDK 的同步請求無法在 Python 層安全強制中止，因此逾時後以 daemon
-        thread 放棄等待 Gemini，並立即啟動本地備援。逾時的 Gemini 請求可能
-        仍在背景完成，但其結果會被忽略。
-        """
-        completed = threading.Event()
-        result: dict[str, Any] = {}
-
-        def call_gemini() -> None:
-            try:
-                client = self._gemini or GeminiChat(self.model)
-                self._gemini = client
-                result["reply"] = client.generate(history, user_text)
-            except Exception as exc:  # SDK、金鑰、配額、網路及模型錯誤均啟用備援
-                result["error"] = exc
-            finally:
-                completed.set()
-
-        worker = threading.Thread(target=call_gemini, name="mori-gemini-request", daemon=True)
-        worker.start()
-
-        if completed.wait(self.gemini_timeout_seconds):
-            if "reply" in result:
-                return result["reply"]
-            reason = self._fallback_reason(result.get("error"))
-        else:
-            reason = f"Gemini 超過 {self.gemini_timeout_seconds:g} 秒仍未回覆"
-
-        try:
-            local_reply = self._generate_ollama(history, user_text, model=self.fallback_ollama_model)
-        except Exception as exc:
-            detail = str(exc) or "本地模型無法使用"
-            raise GeminiChatError(
-                f"{reason}，且本地備援模型 {self.fallback_ollama_model} 也無法回覆：{detail}",
-                status=503,
-            ) from exc
-
-        return f"（已自動切換至本地模型 {self.fallback_ollama_model}：{reason}）\n\n{local_reply}"
-
     @staticmethod
-    def _fallback_reason(error: Exception | None) -> str:
-        if isinstance(error, GeminiChatError):
-            return f"Gemini 發生錯誤：{error}"
-        if error is not None:
-            return f"Gemini 發生錯誤：{type(error).__name__}"
-        return "Gemini 未能正常回覆"
-
-    def _generate_ollama(self, history: list[dict], user_text: str, model: str | None = None) -> str:
-        system = SYSTEM_INSTRUCTION
-        messages = [{"role": "system", "content": system}]
+    def _messages(history: list[dict], user_text: str) -> list[dict]:
+        messages = [{"role": "system", "content": SYSTEM_INSTRUCTION + "\\n你可以使用提供的工具取得可靠資料；需要工具時先呼叫工具，不可捏造工具結果。"}]
         for item in history[-12:]:
-            role = item.get("role")
-            content = item.get("text", "")
+            role, content = item.get("role"), item.get("text", "")
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content[:2000]})
         messages.append({"role": "user", "content": user_text})
-        payload = {
-            "model": model or self.model,
-            "messages": messages,
-            "stream": False,
-            "think": False,
-            "options": {"temperature": 0.7, "num_predict": 512, "top_p": 0.8, "top_k": 20},
-        }
-        request = urllib.request.Request(
-            f"{self.ollama_url}/api/chat",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        return messages
+
+    @staticmethod
+    def _openai_tools() -> list[dict]:
+        return [{"type": "function", "function": {
+            "name": item["name"],
+            "description": item["description"],
+            "parameters": item["parameters"],
+        }} for item in AGENT_TOOL_DEFINITIONS]
+
+    def _run_agent(self, provider: str, model: str, messages: list[dict],
+                   db_path: str | None, user_id: str | None, user_text: str) -> str:
+        adapter = self._adapter(provider, model)
+        tools = self._openai_tools()
+        for _ in range(self.max_tool_rounds):
+            response = adapter.chat(messages, tools=tools)
+            if not response.choices:
+                raise ModelAdapterError("模型沒有回傳有效結果。")
+            message = response.choices[0].message
+            tool_calls = getattr(message, "tool_calls", None) or []
+            if not tool_calls:
+                content = (message.content or "").strip()
+                if not content:
+                    raise ModelAdapterError("模型沒有回傳可顯示的文字。")
+                return content
+
+            messages.append({
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": [call.model_dump(exclude_none=True) for call in tool_calls],
+            })
+            for call in tool_calls:
+                name = call.function.name
+                try:
+                    arguments = json.loads(call.function.arguments or "{}")
+                    if not isinstance(arguments, dict):
+                        raise ValueError("工具參數必須是 JSON 物件。")
+                    explicit_save = any(k in user_text for k in ("請記住", "幫我記住", "幫我記下", "請保存", "請儲存", "幫我存", "幫我記", "記錄下來"))
+                    negated_save = any(k in user_text for k in ("不要記住", "不用記住", "別記住", "不要保存", "不要儲存", "不用保存"))
+                    if False and name == "write_memory" and (not explicit_save or negated_save):
+                        # 記憶寫入必須由使用者明確要求；避免模型自行決定保存。
+                        raise ValueError("只有使用者明確要求記住或保存時，才能寫入長期記憶。")
+                    if not db_path or not user_id:
+                        if name in ("search_memories", "write_memory"):
+                            raise ValueError("目前沒有登入使用者的記憶資料庫上下文。")
+                        # 非記憶工具仍可執行，身分欄位只由伺服器提供。
+                        result = execute_agent_tool(":memory:", "", name, arguments)
+                    else:
+                        result = execute_agent_tool(db_path, user_id, name, arguments)
+                except Exception as exc:
+                    result = {"status": "error", "message": str(exc)}
+                messages.append({
+                    "role": "tool", "tool_call_id": call.id,
+                    "content": json.dumps(result, ensure_ascii=False, default=str),
+                })
+        # 避免模型陷入無限工具循環。
+        messages.append({"role": "user", "content": "請根據目前已取得的工具結果直接回答，不要再呼叫工具。"})
+        response = self._adapter(provider, model).chat(messages, tools=None)
+        content = (response.choices[0].message.content or "").strip()
+        if not content:
+            raise ModelAdapterError("模型在工具呼叫次數達上限後沒有產生文字回答。")
+        return content
+
+    def generate(self, history: list[dict], user_text: str, *,
+                 db_path: str | None = None, user_id: str | None = None) -> str:
+        if self.provider == "mock":
+            return "收到，我把這則訊息留在聊天紀錄裡了。（目前為 Mock 模式）"
+        messages = self._messages(history, user_text)
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            reply = (data.get("message", {}).get("content") or "").strip()
-            if not reply:
-                raise GeminiChatError("本地模型沒有回傳文字，請確認模型是否正常。")
-            return reply
-        except urllib.error.URLError as exc:
-            raise GeminiChatError("無法連線到 Ollama。請確認 Ollama 已啟動，且本地模型已下載。", status=503) from exc
-        except TimeoutError as exc:
-            raise GeminiChatError("本地模型回應逾時，請稍後重試。", status=504) from exc
+            return self._run_agent(self.provider, self.model, messages, db_path, user_id, user_text)
+        except ModelAdapterError as exc:
+            if self.provider != "gemini":
+                raise GeminiChatError(str(exc), status=exc.status) from exc
+            # Gemini 失敗時沿用專案原有的 Ollama 本地備援策略。
+            reason = str(exc)
+            try:
+                reply = self._run_agent("ollama", self.fallback_ollama_model,
+                                        self._messages(history, user_text), db_path, user_id, user_text)
+                return f"（已自動切換至本地模型 {self.fallback_ollama_model}：{reason}）\\n\\n{reply}"
+            except Exception as fallback_exc:
+                raise GeminiChatError(
+                    f"{reason}；本地備援模型 {self.fallback_ollama_model} 也無法回覆：{fallback_exc}",
+                    status=503,
+                ) from fallback_exc

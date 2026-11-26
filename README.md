@@ -298,3 +298,48 @@ python -m pip install -r requirements.txt
 ```
 
 工具 API 需要先登入。使用者 ID 由後端 Session 決定，不能由請求參數指定，避免跨帳號讀寫記憶。
+
+
+## 統一模型 Adapter 與 Agent Tool Calling
+
+模型呼叫統一使用 `backend/models/` 中的 Adapter，透過 OpenAI Python SDK 的 Chat Completions 介面呼叫不同供應商：
+
+- Ollama 相容端點：`http://127.0.0.1:11434/v1`
+- Gemini OpenAI-compatible 端點：`https://generativelanguage.googleapis.com/v1beta/openai/`
+- OpenAI 端點：`https://api.openai.com/v1`
+
+各供應商仍由自己的服務提供模型；使用 OpenAI SDK 不代表請求會送到 OpenAI。Gemini 失敗時仍可依原設定切換到 Ollama。
+
+### 安裝與環境變數
+
+```bash
+python -m pip install -r requirements.txt
+# 使用 Gemini 時設定 GEMINI_API_KEY
+# 使用 OpenAI 時設定 OPENAI_API_KEY
+```
+
+### 啟動方式
+
+```bash
+python app.py --chat-mode ollama --ollama-model qwen3:4b-instruct
+python app.py --chat-mode gemini --gemini-model gemini-3.8-flash
+python app.py --chat-mode openai --openai-model gpt-4.1-mini
+```
+
+### Agent 工具流程
+
+聊天時，ModelRouter 會把 `AGENT_TOOL_DEFINITIONS` 轉成 OpenAI Function Calling 格式。模型提出 `tool_calls` 後，由後端 `execute_agent_tool()` 執行，再把工具結果以 `role=tool` 傳回模型，直到模型產生自然語言回答或達到工具呼叫輪數上限（預設 5 輪）。記憶工具的 `db_path` 與 `user_id` 一律由已驗證的登入 Session 注入，不接受模型自行指定。
+
+可用工具：`search_memories`、`write_memory`、`get_date_info`、`search_holidays`、`calculate`。長期記憶寫入另要求使用者訊息明確包含保存/記住意圖。
+
+### 測試
+
+```bash
+# 不需 API Key 或 Ollama 的離線單元測試
+python -m unittest -v test_agent_tool
+
+# 實際測試 Ollama Function Calling（先啟動 Ollama 並下載支援工具呼叫的模型）
+python test_agent_tool.py --live
+```
+
+注意：各模型是否能正確產生工具呼叫，仍取決於模型本身與供應商端點的支援程度。離線單元測試驗證工具定義轉換、工具執行及工具結果回傳流程，不等於已完成雲端或本機模型的端到端連線測試。

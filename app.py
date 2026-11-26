@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from backend.chat import load_messages, save_chat_turn
 from backend.gemini_chat import GeminiChatError
 from backend.model_router import ModelRouter
+from backend.agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
 from backend.database import DEFAULT_DB_PATH, init_db, export_snapshot
 from backend.retrieval import hybrid_search
 from backend.services import import_case_to_db, create_correction_preview, confirm_correction_commit
@@ -99,7 +100,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/tools":
-            self._send_json({"status": "ok", "tools": MEMORY_TOOL_DEFINITIONS})
+            self._send_json({"status": "ok", "tools": AGENT_TOOL_DEFINITIONS})
             return
 
         if parsed.path == "/api/chat/status":
@@ -180,7 +181,9 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                     return
                 messages = save_chat_turn(
                     db_path, payload.get("text"), payload.get("request_id"),
-                    reply_generator=self.server.reply_generator,
+                    reply_generator=lambda history, text: self.server.model_router.generate(
+                        history, text, db_path=db_path, user_id=user["id"]
+                    ),
                     user_id=user["id"],
                 )
                 self._send_json({"status": "ok", "messages": messages})
@@ -253,8 +256,10 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="啟動 Mori 單一 Python 後端伺服器")
     parser.add_argument("--port", type=int, default=8000, help="監聽埠號 (預設 8000)")
-    parser.add_argument("--chat-mode", choices=("mock", "gemini", "ollama"), default="mock",
-                        help="預設聊天供應商：mock、gemini 或 ollama")
+    parser.add_argument("--chat-mode", choices=("mock", "gemini", "ollama", "openai"), default="mock",
+                        help="預設聊天供應商：mock、gemini、ollama 或 openai")
+    parser.add_argument("--openai-model", default="gpt-4.1-mini",
+                        help="OpenAI 預設模型名稱")
     parser.add_argument("--gemini-model", default="gemini-3.8-flash",
                         help="Gemini 預設模型名稱")
     parser.add_argument("--ollama-model", default="qwen3:4b-instruct",
@@ -269,14 +274,15 @@ def main():
     init_db(DB_PATH)
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), MoriRequestHandler)
-    initial_model = args.ollama_model if args.chat_mode == "ollama" else args.gemini_model if args.chat_mode == "gemini" else "mock"
+    initial_model = (args.ollama_model if args.chat_mode == "ollama" else
+                     args.gemini_model if args.chat_mode == "gemini" else
+                     args.openai_model if args.chat_mode == "openai" else "mock")
     server.model_router = ModelRouter(
         args.chat_mode,
         initial_model,
         fallback_ollama_model=args.fallback_ollama_model,
         gemini_timeout_seconds=args.gemini_timeout,
     )
-    server.reply_generator = server.model_router.generate
     print(f"Mori 伺服器已啟動：http://127.0.0.1:{args.port}")
     print(f"聊天供應商：{args.chat_mode}（{initial_model}）")
     server.serve_forever()
