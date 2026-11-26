@@ -2,3 +2,9 @@
 data/*
 lab/*
 *.zip
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+__pycache__/

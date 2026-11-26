@@ -1,13 +1,15 @@
 
 # Mori｜目前開發進度
 
-更新日期：2026/11/18
+更新日期：2026/11/26（合併 mori 與 mori_project）
 
 ## 一、目前整體狀態
 
-Mori 目前已完成 Gemini 自然聊天、近期上下文管理及 SQLite 聊天儲存。
+Mori 目前已完成多使用者登入與資料隔離、可切換的聊天模型層（Mock／Ollama／Gemini／OpenAI）、Agent 工具呼叫、近期上下文管理及 SQLite 聊天儲存，並已合併 Groq 結構化資訊擷取模組（`backend/extraction.py`）。
 
-但 AI 自動整理日記、跨對話長期記憶、記憶修正同步及「我的」個人紀錄尚未完成整合。
+資訊擷取目前可獨立執行，也可由登入後的 `POST /api/extract` 呼叫，但尚未接入聊天流程，也未寫入長期記憶。
+
+AI 自動整理日記、跨對話長期記憶、記憶修正同步及「我的」個人紀錄尚未完成整合。
 
 狀態說明：
 - ✅ 已完成或已有可用功能
@@ -98,14 +100,21 @@ Mori 目前已完成 Gemini 自然聊天、近期上下文管理及 SQLite 聊�
 
 ## 四、尚未完成功能 ⬜
 
-### 1. AI 資訊擷取
-- [ ] 使用 Gemini Structured Output
-- [ ] 擷取人物、事件與日期
-- [ ] 辨識偏好及人物關係
-- [ ] 區分確定與不確定資訊
+### 1. AI 資訊擷取（已有基礎，尚未整合）
+已完成（見下方「AI 資訊擷取」章節）：
+- [x] Groq Structured Output（openai/gpt-oss-20b）
+- [x] Pydantic 資料格式與九種資訊分類
+- [x] 確定程度、時間性質、原始時間文字
+- [x] source_quote 原文存在性驗證
+- [x] 離線單元測試與 `/api/extract` 端點
+
+尚未完成：
+- [ ] 驗證 source_quote 與擷取內容的語意一致性
+- [ ] 保存原始訊息來源 message_id
+- [ ] 聊天後自動擷取，並使用近期上下文輔助
 - [ ] 判斷新增、補充、更正、狀態改變
-- [ ] 保存原始訊息來源 ID
 - [ ] 將結構化資訊寫入長期記憶資料庫
+- [ ] 完整擷取測試集與正式準確率評估
 
 ### 2. 長期記憶與跨對話
 - [ ] 自動建立及辨識事件 ID
@@ -168,9 +177,9 @@ Mori 目前已完成 Gemini 自然聊天、近期上下文管理及 SQLite 聊�
 - [ ] 與每日紀錄共用事實來源
 
 ### 8. 多人使用與安全
-- [ ] 使用者登入
-- [ ] 各使用者聊天資料隔離
-- [ ] 各使用者日記與記憶隔離
+- [x] 使用者登入
+- [x] 各使用者聊天資料隔離
+- [x] 各使用者日記與記憶隔離
 - [ ] 修正權限檢查
 - [ ] API 使用量限制
 - [ ] 資料刪除與隱私設定
@@ -343,3 +352,39 @@ python test_agent_tool.py --live
 ```
 
 注意：各模型是否能正確產生工具呼叫，仍取決於模型本身與供應商端點的支援程度。離線單元測試驗證工具定義轉換、工具執行及工具結果回傳流程，不等於已完成雲端或本機模型的端到端連線測試。
+
+
+## AI 資訊擷取（Groq Structured Output）
+
+由原 mori_project 合併而來，位於 `backend/extraction.py`。
+
+- 模型：Groq `openai/gpt-oss-20b`，`reasoning_effort="low"`，以 JSON Schema 限制輸出。
+- 輸出：`ExtractionResult.facts`，每筆 `ExtractedFact` 包含 `fact_type`（九種）、`subject`、`event`、`relation`、`value`、`modality`（已確定／不確定／待確認／意向）、`time_expression`、`temporal_scope`、`source_quote`。
+- 驗證：Pydantic 驗證格式；`source_quote` 必須逐字出現在輸入訊息，否則丟棄整次結果。
+- 錯誤：一律轉成 `ExtractionError`（缺金鑰、缺套件回 503；API 失敗、格式或原文驗證失敗回 502），不洩漏金鑰或 SDK 細節。
+- 環境變數：`GROQ_API_KEY`（不可寫入程式碼或上傳 GitHub）。
+
+```bash
+python -m pip install -r requirements.txt
+# 離線單元測試（不需 API Key）
+python -m unittest -v test_extraction
+# 實際呼叫 Groq
+python test_extraction.py --live
+python test_groq.py   # 自然聊天與速度測試
+```
+
+API（需登入，不寫入記憶）：
+
+```
+POST /api/extract   {"text": "我昨天很累"}
+```
+
+已知限制（沿用 mori_project 開發紀錄）：偶爾遺漏人物關係或重要資訊、把他人偏好誤認為使用者偏好、relation／value 欄位不一致、時間性質判斷錯誤。原文存在性驗證無法保證語意正確，尚未做正式準確率評估。
+
+## 合併說明
+
+- 以 `mori/` 為主幹：保留多使用者資料庫（`backend/database.py`、`auth.py`）、`model_router.py` 與 `agent_tools.py`。
+- 從 `mori_project/` 帶入：`backend/extraction.py`、`test_extraction.py`、`test_groq.py`。
+- 未帶入：`backend/gemini_chat.py`（已由 `model_router` 取代）、`mori_project` 的舊版資料庫與 `chat.db`、舊版 `index.html`、`database.py`／`services.py`。
+- 三份研究資料集兩邊完全相同，未做變更。
+- 下一步：把擷取結果轉成 `memories`／`memory_sources` 資料（長期記憶管理階段），並將 Groq 做成 `model_router` 的另一個 Adapter。

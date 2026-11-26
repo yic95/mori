@@ -13,6 +13,7 @@
 - POST /notes/organize        -> 整理本次聊天範圍並累積至主題筆記
 - POST /corrections/preview   -> 選取筆記句子提出修正，產生原因判讀、有效期間與前後差異預覽
 - POST /corrections/confirm   -> 帶入 preview_id 與 request_id，於同一短交易原子提交更新
+- POST /api/extract           -> 需登入；以 Groq Structured Output 擷取聊天文字的結構化資訊（不寫入記憶）
 - POST /api/import_case       -> 一鍵將 JSON 測試案例匯入 SQLite（免手動逐筆輸入！）
 """
 
@@ -24,9 +25,16 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
 from backend.chat import load_messages, save_chat_turn
-from backend.gemini_chat import GeminiChatError
-from backend.model_router import ModelRouter
+# from backend.gemini_chat import GeminiChatError
+from backend.model_router import ModelRouter, GeminiChatError
 from backend.agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
+try:  # 擷取模組需要 pydantic；未安裝時伺服器仍可啟動，只有 /api/extract 不可用
+    from backend.extraction import ExtractionError, extract_facts
+except ImportError:
+    extract_facts = None
+
+    class ExtractionError(Exception):
+        status = 503
 from backend.database import DEFAULT_DB_PATH, init_db, export_snapshot
 from backend.retrieval import hybrid_search
 from backend.services import import_case_to_db, create_correction_preview, confirm_correction_commit
@@ -189,6 +197,14 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": "ok", "messages": messages})
                 return
 
+            if parsed.path == "/api/extract":
+                # 只回傳結構化結果，不寫入長期記憶（擷取結果轉記憶屬下一階段）。
+                if extract_facts is None:
+                    raise ExtractionError("尚未安裝 pydantic／groq，請先執行 pip install -r requirements.txt。")
+                result = extract_facts(payload.get("text", ""))
+                self._send_json({"status": "ok", **result.model_dump()})
+                return
+
             if parsed.path == "/api/import_case":
                 # 支援直接傳入 case JSON 或指定 case_id 從 datasets/ 載入
                 if "case_id" in payload and "memories" not in payload:
@@ -245,6 +261,8 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": f"Unknown endpoint {parsed.path}"}, status=404)
+        except ExtractionError as e:
+            self._send_json({"status": "error", "message": str(e)}, status=e.status)
         except GeminiChatError as e:
             self._send_json({"status": "error", "message": str(e)}, status=e.status)
         except (ValueError, KeyError, TypeError) as e:

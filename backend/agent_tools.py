@@ -49,6 +49,15 @@ AGENT_TOOL_DEFINITIONS = [
         }
     },
     {
+        "name": "today",
+        "description": "取得現在日期時間",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+    },
+    {
         "name": "get_date_info",
         "description": "查詢指定日期的星期、年月日、週數及距離今天的天數。未指定日期時查詢今天。",
         "parameters": {
@@ -179,6 +188,10 @@ def get_date_info(date: str | None = None,
     }
 
 
+def get_today():
+    return {"today": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+
 def search_holidays(year: int | None = None, start_date: str | None = None,
                     end_date: str | None = None, keyword: str | None = None,
                     country: str = "TW") -> dict[str, Any]:
@@ -301,6 +314,8 @@ def execute_agent_tool(db_path: str, user_id: str, name: str,
         return search_memories(db_path, user_id, **arguments)
     if name == "write_memory":
         return write_memory(db_path, user_id, **arguments)
+    if name == "today":
+        return get_today()
     if name == "get_date_info":
         return get_date_info(**arguments)
     if name == "search_holidays":
