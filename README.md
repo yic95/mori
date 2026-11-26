@@ -47,7 +47,7 @@ Mori 目前已完成 Gemini 自然聊天、近期上下文管理及 SQLite 聊�
 - [x] 使用者訊息儲存
 - [x] AI 回覆儲存
 - [x] 重新整理後讀取聊天紀錄
-- [x] 聊天資料保存在 data/chat.db
+- [x] 帳號、Session、聊天、記憶與筆記共用 data/mori.db
 
 ---
 

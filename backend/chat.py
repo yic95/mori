@@ -2,34 +2,21 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from datetime import datetime, timezone
 from typing import Callable
 from uuid import UUID
 
-from .database import get_connection
+from .database import (
+    db_load_chat_messages, db_find_existing_chat_messages,
+    db_recent_chat_messages, db_save_chat_turn,
+)
 
 SESSION_ID = "main"
 MOCK_REPLY = "收到，我把這則訊息留在聊天紀錄裡了。"
 
 
-def load_messages(db_path: str) -> list[dict]:
-    with closing(get_connection(db_path)) as conn:
-        rows = conn.execute(
-            """SELECT id, session_id, role, text, sent_at
-               FROM messages WHERE session_id = ? ORDER BY rowid""",
-            (SESSION_ID,),
-        )
-        return [dict(row) for row in rows]
-
-
-def _existing_messages(conn, user_id: str, assistant_id: str) -> list[dict]:
-    rows = conn.execute(
-        """SELECT id, session_id, role, text, sent_at FROM messages
-           WHERE session_id = ? AND id IN (?, ?) ORDER BY rowid""",
-        (SESSION_ID, user_id, assistant_id),
-    ).fetchall()
-    return [dict(row) for row in rows]
+def load_messages(db_path: str, user_id: str) -> list[dict]:
+    return db_load_chat_messages(db_path, user_id, f"{user_id}:{SESSION_ID}")
 
 
 def _check_duplicate(rows: list[dict], text: str) -> list[dict]:
@@ -44,6 +31,7 @@ def save_chat_turn(
     text: str,
     request_id: str,
     reply_generator: Callable[[list[dict], str], str] | None = None,
+    user_id: str = "",
 ) -> list[dict]:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("請輸入訊息。")
@@ -55,45 +43,30 @@ def save_chat_turn(
         turn_id = UUID(request_id).hex
     except ValueError:
         raise ValueError("送出識別碼格式有誤。") from None
+    if not user_id:
+        raise ValueError("缺少登入使用者識別。")
 
     text = text.strip()
-    user_id, assistant_id = f"U-{turn_id}", f"A-{turn_id}"
+    user_message_id, assistant_id = f"U-{turn_id}", f"A-{turn_id}"
+    conversation_id = f"{user_id}:{SESSION_ID}"
 
-    # 先檢查 request_id，重送相同請求不會重複呼叫 Gemini 或新增訊息。
-    with closing(get_connection(db_path)) as conn:
-        existing = _existing_messages(conn, user_id, assistant_id)
-        if existing:
-            return _check_duplicate(existing, text)
-        recent = conn.execute(
-            """SELECT role, text FROM messages WHERE session_id = ?
-               ORDER BY rowid DESC LIMIT 12""",
-            (SESSION_ID,),
-        ).fetchall()
-        history = [dict(row) for row in reversed(recent)]
+    existing = db_find_existing_chat_messages(
+        db_path, user_id, conversation_id, user_message_id, assistant_id
+    )
+    if existing:
+        return _check_duplicate(existing, text)
 
-    # API 呼叫放在資料庫交易外面，避免網路等待時鎖住 SQLite。
-    # 失敗時不儲存新訊息，讓前端能以同一 request_id 重試。
+    history = db_recent_chat_messages(db_path, user_id, conversation_id, 12)
     reply = reply_generator(history, text) if reply_generator else MOCK_REPLY
     if not isinstance(reply, str) or not reply.strip():
         raise ValueError("Mori 沒有產生有效回覆。")
 
     sent_at = datetime.now(timezone.utc).isoformat()
-    with closing(get_connection(db_path)) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        existing = _existing_messages(conn, user_id, assistant_id)
-        if existing:
-            return _check_duplicate(existing, text)
-        conn.execute(
-            "INSERT OR IGNORE INTO conversations (id, started_at) VALUES (?, ?)",
-            (SESSION_ID, sent_at),
-        )
-        messages = [
-            dict(id=user_id, session_id=SESSION_ID, role="user", text=text, sent_at=sent_at),
-            dict(id=assistant_id, session_id=SESSION_ID, role="assistant", text=reply.strip(), sent_at=sent_at),
-        ]
-        conn.executemany(
-            """INSERT INTO messages (id, session_id, role, text, sent_at)
-               VALUES (:id, :session_id, :role, :text, :sent_at)""",
-            messages,
-        )
-        return messages
+    messages = [
+        dict(id=user_message_id, user_id=user_id, session_id=conversation_id,
+             role="user", text=text, sent_at=sent_at),
+        dict(id=assistant_id, user_id=user_id, session_id=conversation_id,
+             role="assistant", text=reply.strip(), sent_at=sent_at),
+    ]
+    # 最終重複檢查與兩筆訊息寫入在 database.py 的單一交易內完成。
+    return db_save_chat_turn(db_path, user_id, conversation_id, sent_at, messages)

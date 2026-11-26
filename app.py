@@ -26,15 +26,14 @@ from urllib.parse import urlparse
 from backend.chat import load_messages, save_chat_turn
 from backend.gemini_chat import GeminiChatError
 from backend.model_router import ModelRouter
-from backend.database import CHAT_SCHEMA_SQL, init_db, export_snapshot, get_connection
+from backend.database import DEFAULT_DB_PATH, init_db, export_snapshot
 from backend.retrieval import hybrid_search
 from backend.services import import_case_to_db, create_correction_preview, confirm_correction_commit
-from backend.auth import (init_auth_db, register_user, create_session, get_user_for_token,
-                          delete_session, user_database_paths, SESSION_DAYS)
+from backend.auth import (register_user, create_session, get_user_for_token,
+                          delete_session, SESSION_DAYS)
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = str(ROOT / "data" / "mori.db")
-CHAT_DB_PATH = str(ROOT / "data" / "chat.db")
+DB_PATH = DEFAULT_DB_PATH
 
 
 class MoriRequestHandler(BaseHTTPRequestHandler):
@@ -56,9 +55,6 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "error", "message": "請先登入。", "code": "AUTH_REQUIRED"}, status=401)
             return None
         return user
-
-    def _user_db_paths(self, user):
-        return user_database_paths(ROOT, user["id"])
 
     def _set_session_cookie(self, token, expires_at):
         secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
@@ -91,17 +87,15 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
         user = self._require_user()
         if not user:
             return
-        db_path, chat_db_path = self._user_db_paths(user)
-        init_db(chat_db_path, schema=CHAT_SCHEMA_SQL)
-        init_db(db_path)
+        db_path = DB_PATH
 
         if parsed.path == "/api/snapshot":
-            snap = export_snapshot(db_path)
+            snap = export_snapshot(db_path, user["id"])
             self._send_json({"status": "ok", "tables": snap})
             return
 
         if parsed.path == "/api/chat/messages":
-            self._send_json({"status": "ok", "messages": load_messages(chat_db_path)})
+            self._send_json({"status": "ok", "messages": load_messages(db_path, user["id"])})
             return
 
         if parsed.path == "/api/chat/status":
@@ -160,9 +154,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             user = self._require_user()
             if not user:
                 return
-            db_path, chat_db_path = self._user_db_paths(user)
-            init_db(chat_db_path, schema=CHAT_SCHEMA_SQL)
-            init_db(db_path)
+            db_path = DB_PATH
 
             if parsed.path == "/api/chat/config":
                 provider = payload.get("provider", "")
@@ -176,8 +168,9 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"status": "error", "message": "請使用 application/json。"}, status=415)
                     return
                 messages = save_chat_turn(
-                    chat_db_path, payload.get("text"), payload.get("request_id"),
+                    db_path, payload.get("text"), payload.get("request_id"),
                     reply_generator=self.server.reply_generator,
+                    user_id=user["id"],
                 )
                 self._send_json({"status": "ok", "messages": messages})
                 return
@@ -195,7 +188,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                     target = next((c for c in all_cases if c["case_id"] == payload["case_id"]), all_cases[0])
                 else:
                     target = payload
-                res = import_case_to_db(db_path, target, clear_existing=True)
+                res = import_case_to_db(db_path, user["id"], target, clear_existing=True)
                 self._send_json(res)
                 return
 
@@ -203,7 +196,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 text = payload.get("text", "")
                 mode = payload.get("mode", "current")
                 query_date = payload.get("query_date", "2026-04-05")
-                hits = hybrid_search(db_path, text, mode=mode, query_date=query_date)
+                hits = hybrid_search(db_path, text, mode=mode, query_date=query_date, user_id=user["id"])
                 valid_hits = [h for h in hits if h["eligible"]]
                 top_val = valid_hits[0]["value"] if valid_hits else "目前無相符紀錄"
                 self._send_json({
@@ -216,6 +209,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/corrections/preview":
                 draft = create_correction_preview(
                     db_path=db_path,
+                    user_id=user["id"],
                     claim_id=payload["claim_id"],
                     correction_text=payload["correction_text"],
                     valid_from=payload.get("valid_from"),
@@ -228,6 +222,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/corrections/confirm":
                 res = confirm_correction_commit(
                     db_path=db_path,
+                    user_id=user["id"],
                     preview_id=payload["preview_id"],
                     request_id=payload.get("request_id"),
                     simulate_failure_step=payload.get("simulate_failure_step")
@@ -259,17 +254,8 @@ def main():
                         help="Gemini 等待秒數，超時後切換本地模型（預設 10 秒）")
     args = parser.parse_args()
 
-    init_auth_db()
-    init_db(CHAT_DB_PATH, schema=CHAT_SCHEMA_SQL)
+    # 帳號、Session、聊天、記憶與筆記共用唯一 SQLite 檔案。
     init_db(DB_PATH)
-    # 若資料庫為空，預設載入第一組情境
-    formal_file = ROOT / "datasets" / "formal" / "formal_36_cases.json"
-    if formal_file.exists():
-        with get_connection(DB_PATH) as conn:
-            cnt = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-        if cnt == 0:
-            cases = json.loads(formal_file.read_text(encoding="utf-8"))
-            import_case_to_db(DB_PATH, cases[0], clear_existing=True)
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), MoriRequestHandler)
     initial_model = args.ollama_model if args.chat_mode == "ollama" else args.gemini_model if args.chat_mode == "gemini" else "mock"
