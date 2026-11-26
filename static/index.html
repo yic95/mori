@@ -200,6 +200,7 @@
             <select id="chatProviderSelect" class="w-full rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-800">
               <option value="ollama">本地模型 · Ollama</option>
               <option value="gemini">雲端模型 · Gemini</option>
+              <option value="groq">雲端模型 · Groq</option>
               <option value="mock">Mock · 固定回覆</option>
             </select>
           </label>
@@ -975,7 +976,7 @@
       const savedMode = chatMode === 'saved';
       const messages = savedMode ? savedMessages : appState.messages;
       document.getElementById('btnToggleDatePop').classList.toggle('hidden', savedMode);
-      const providerLabel = liveChatMode === 'ollama' ? '本地模型' : liveChatMode === 'gemini' ? '雲端模型' : '固定回覆';
+      const providerLabel = liveChatMode === 'ollama' ? '本地模型' : (liveChatMode === 'gemini' || liveChatMode === 'groq') ? '雲端模型' : '固定回覆';
       document.getElementById('chatModeLabel').textContent = savedMode
         ? `${providerLabel} · ${liveModelName}`
         : appState.title + ' · 示範';
@@ -1701,7 +1702,7 @@
           ? `已切換至 ${liveModelName}。若 Gemini 發生錯誤或超過 20 秒，將自動改用本地 Qwen3-4B。`
           : `已切換至 ${liveModelName}。新訊息將使用此模型。`;
         renderChatPage();
-        showToast('模型已切換', `${liveChatMode === 'ollama' ? '本地' : liveChatMode === 'gemini' ? '雲端' : 'Mock'} · ${liveModelName}`);
+        showToast('模型已切換', `${liveChatMode === 'ollama' ? '本地' : (liveChatMode === 'gemini' || liveChatMode === 'groq') ? '雲端' : 'Mock'} · ${liveModelName}`);
       } catch (error) {
         status.textContent = error.message || '模型設定失敗。';
       }
@@ -1962,10 +1963,11 @@
     document.getElementById('btnRefreshModels').addEventListener('click', refreshModelAvailability);
     document.getElementById('btnApplyModel').addEventListener('click', applyChatModel);
     document.getElementById('chatProviderSelect').addEventListener('change', (event) => {
-      const defaults = { ollama: 'qwen3:4b', gemini: 'gemini-3.8-flash', mock: 'mock' };
+      const defaults = { ollama: 'qwen3:4b', gemini: 'gemini-3.8-flash', groq: 'openai/gpt-oss-20b', mock: 'mock' };
       document.getElementById('chatModelInput').value = defaults[event.target.value];
       document.getElementById('modelConnectionStatus').textContent = event.target.value === 'ollama'
         ? '請確認 Ollama 已啟動，且已下載指定模型。'
+        : event.target.value === 'groq' ? 'Groq 需要在後端設定 GROQ_API_KEY。'
         : event.target.value === 'gemini' ? 'Gemini 需要在後端設定 GEMINI_API_KEY；錯誤或超過 20 秒會自動切換本地 Qwen3-4B。' : 'Mock 模式不會呼叫 LLM。';
     });
 

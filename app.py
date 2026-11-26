@@ -274,8 +274,10 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="啟動 Mori 單一 Python 後端伺服器")
     parser.add_argument("--port", type=int, default=8000, help="監聽埠號 (預設 8000)")
-    parser.add_argument("--chat-mode", choices=("mock", "gemini", "ollama", "openai"), default="mock",
-                        help="預設聊天供應商：mock、gemini、ollama 或 openai")
+    parser.add_argument("--chat-mode", choices=("mock", "gemini", "ollama", "openai", "groq"), default="mock",
+                        help="預設聊天供應商：mock、gemini、ollama、openai 或 groq")
+    parser.add_argument("--groq-model", default="openai/gpt-oss-20b",
+                        help="Groq 預設模型名稱（需設定 GROQ_API_KEY）")
     parser.add_argument("--openai-model", default="gpt-4.1-mini",
                         help="OpenAI 預設模型名稱")
     parser.add_argument("--gemini-model", default="gemini-3.8-flash",
@@ -294,7 +296,8 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", args.port), MoriRequestHandler)
     initial_model = (args.ollama_model if args.chat_mode == "ollama" else
                      args.gemini_model if args.chat_mode == "gemini" else
-                     args.openai_model if args.chat_mode == "openai" else "mock")
+                     args.openai_model if args.chat_mode == "openai" else
+                     args.groq_model if args.chat_mode == "groq" else "mock")
     server.model_router = ModelRouter(
         args.chat_mode,
         initial_model,

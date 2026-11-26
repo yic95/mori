@@ -316,6 +316,7 @@ python -m pip install -r requirements.txt
 - Ollama 相容端點：`http://127.0.0.1:11434/v1`
 - Gemini OpenAI-compatible 端點：`https://generativelanguage.googleapis.com/v1beta/openai/`
 - OpenAI 端點：`https://api.openai.com/v1`
+- Groq 端點：`https://api.groq.com/openai/v1`（需設定 `GROQ_API_KEY`，預設模型 `openai/gpt-oss-20b`，可用 `GROQ_MODEL` 或 `--groq-model` 覆寫）
 
 各供應商仍由自己的服務提供模型；使用 OpenAI SDK 不代表請求會送到 OpenAI。Gemini 失敗時仍可依原設定切換到 Ollama。
 
@@ -333,6 +334,7 @@ python -m pip install -r requirements.txt
 python app.py --chat-mode ollama --ollama-model qwen3:4b-instruct
 python app.py --chat-mode gemini --gemini-model gemini-3.8-flash
 python app.py --chat-mode openai --openai-model gpt-4.1-mini
+python app.py --chat-mode groq --groq-model openai/gpt-oss-20b
 ```
 
 ### Agent 工具流程
@@ -342,6 +344,13 @@ python app.py --chat-mode openai --openai-model gpt-4.1-mini
 可用工具：`search_memories`、`write_memory`、`get_date_info`、`search_holidays`、`calculate`。長期記憶寫入另要求使用者訊息明確包含保存/記住意圖。
 
 ### 測試
+
+```bash
+# Groq Adapter 離線單元測試
+python -m unittest -v test_groq_adapter
+# 連真實模型，確認會呼叫工具（可加 --provider groq/ollama/gemini/openai）
+python test_model_tools.py --provider groq
+```
 
 ```bash
 # 不需 API Key 或 Ollama 的離線單元測試

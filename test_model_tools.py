@@ -8,6 +8,7 @@
     python test_model_tools.py                          # 預設 Ollama qwen3:4b-instruct
     python test_model_tools.py --provider gemini --model gemini-3.8-flash
     python test_model_tools.py --provider openai --model gpt-4.1-mini
+    python test_model_tools.py --provider groq                 # 預設 openai/gpt-oss-20b
     python test_model_tools.py --selftest               # 不連模型，只驗證本測試程式本身
 
 結束代碼：全部通過為 0，否則為 1（模型連不上為 2）。
@@ -138,7 +139,7 @@ def selftest() -> int:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="確認模型會呼叫 Mori 工具")
-    ap.add_argument("--provider", default="ollama", choices=("ollama", "gemini", "openai"))
+    ap.add_argument("--provider", default="ollama", choices=("ollama", "gemini", "openai", "groq"))
     ap.add_argument("--model", default=None, help="模型名稱，預設依供應商環境變數或內建值")
     ap.add_argument("--selftest", action="store_true", help="不連模型，驗證本測試程式")
     args = ap.parse_args()

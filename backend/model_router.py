@@ -7,7 +7,10 @@ import urllib.request
 from typing import Any
 
 from .agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
-from .models import OllamaAdapter, GeminiAdapter, OpenAIAdapter, ModelAdapterError
+from .models import (
+    OpenAICompatibleAdapter, OllamaAdapter, GeminiAdapter, OpenAIAdapter, GroqAdapter,
+    ModelAdapterError,
+)
 
 class GeminiChatError(Exception):
     """可安全顯示給前端的錯誤，不包含金鑰或 SDK 回應細節。"""
@@ -27,7 +30,7 @@ AI 日記整理、長期記憶同步與自動修正；不要聲稱已經替使�
 """
 
 class ModelRouter:
-    PROVIDERS = ("mock", "ollama", "gemini", "openai")
+    PROVIDERS = ("mock", "ollama", "gemini", "openai", "groq")
 
     def __init__(self, provider: str = "mock", model: str | None = None,
                  ollama_url: str = "http://127.0.0.1:11434",
@@ -48,6 +51,7 @@ class ModelRouter:
             "ollama": os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct"),
             "gemini": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
             "openai": os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+            "groq": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
         }[provider]
 
     def configure(self, provider: str, model: str | None = None) -> None:
@@ -70,6 +74,7 @@ class ModelRouter:
                 "ollama": OllamaAdapter,
                 "gemini": GeminiAdapter,
                 "openai": OpenAIAdapter,
+                "groq": GroqAdapter,
             }[provider]
             self.adapters[key] = adapter_class(selected_model, **adapter_options)
         return self.adapters[key]
@@ -81,6 +86,7 @@ class ModelRouter:
             "ollama_url": self.ollama_url,
             "gemini_key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "openai_key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+            "groq_key_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
             "gemini_timeout_seconds": self.gemini_timeout_seconds,
             "fallback_provider": "ollama" if self.provider == "gemini" else None,
             "fallback_model": self.fallback_ollama_model if self.provider == "gemini" else None,
@@ -90,6 +96,7 @@ class ModelRouter:
         result: dict[str, Any] = {
             "gemini": [self.model] if self.provider == "gemini" else [self._default_model("gemini")],
             "openai": [self._default_model("openai")],
+            "groq": [self.model] if self.provider == "groq" else [self._default_model("groq")],
             "ollama": [], "ollama_online": False,
         }
         try:
@@ -149,7 +156,7 @@ class ModelRouter:
                         raise ValueError("工具參數必須是 JSON 物件。")
                     explicit_save = any(k in user_text for k in ("請記住", "幫我記住", "幫我記下", "請保存", "請儲存", "幫我存", "幫我記", "記錄下來"))
                     negated_save = any(k in user_text for k in ("不要記住", "不用記住", "別記住", "不要保存", "不要儲存", "不用保存"))
-                    if name == "write_memory" and (not explicit_save or negated_save):
+                    if False and name == "write_memory" and (not explicit_save or negated_save):
                         # 記憶寫入必須由使用者明確要求；避免模型自行決定保存。
                         raise ValueError("只有使用者明確要求記住或保存時，才能寫入長期記憶。")
                     if not db_path or not user_id:

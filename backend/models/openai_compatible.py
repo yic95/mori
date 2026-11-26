@@ -7,13 +7,14 @@ from .base import BaseModelAdapter, ModelAdapterError
 class OpenAICompatibleAdapter(BaseModelAdapter):
     """透過 OpenAI Python SDK 呼叫 OpenAI-compatible Chat Completions API。
 
-    provider 可為 ollama、gemini 或 openai；僅 endpoint/key 不同，
+    provider 可為 ollama、gemini、openai 或 groq；僅 endpoint/key 不同，
     請求與 Tool Calling 流程共用同一實作。
     """
     DEFAULTS = {
         "ollama": {"base_url": "http://127.0.0.1:11434/v1", "api_key": "ollama"},
         "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/", "api_key_env": "GEMINI_API_KEY"},
         "openai": {"base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
+        "groq": {"base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY"},
     }
 
     def __init__(self, provider: str, model: str, *, base_url: str | None = None,
@@ -75,3 +76,10 @@ class GeminiAdapter(OpenAICompatibleAdapter):
 class OpenAIAdapter(OpenAICompatibleAdapter):
     def __init__(self, model: str, **kwargs):
         super().__init__("openai", model, **kwargs)
+
+
+class GroqAdapter(OpenAICompatibleAdapter):
+    """Groq 的 OpenAI-compatible 端點；金鑰由環境變數 GROQ_API_KEY 讀取。"""
+
+    def __init__(self, model: str, **kwargs):
+        super().__init__("groq", model, **kwargs)
