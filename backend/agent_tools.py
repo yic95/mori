@@ -16,79 +16,72 @@ from .database import db_store_memory, build_search_text, compute_text_hash
 from .llm_client import tokenize_chinese, get_embedding
 from .retrieval import hybrid_search
 
+# 工具定義每次請求都會送給模型，描述越短越省 token；順序與內容也請保持穩定，
+# 讓供應商的 prompt caching（相同前綴）能命中。
 AGENT_TOOL_DEFINITIONS = [
     {
         "name": "search_memories",
-        "description": "搜尋目前登入使用者的長期記憶。使用者詢問過去提過的偏好、人物、事件、日期或地點時呼叫。",
+        "description": "搜尋使用者的長期記憶（過去提過的偏好、人物、事件、日期、地點）。",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "要查詢的自然語言問題或關鍵內容"},
+                "query": {"type": "string", "description": "查詢內容"},
                 "mode": {"type": "string", "enum": ["current", "at_date", "original"], "description": "current=目前有效；at_date=指定日期；original=原始版本"},
-                "query_date": {"type": "string", "description": "YYYY-MM-DD；at_date 模式使用"},
-                "top_k": {"type": "integer", "description": "最多回傳幾筆，1 至 10"}
+                "query_date": {"type": "string", "description": "YYYY-MM-DD，at_date 模式用"},
+                "top_k": {"type": "integer", "description": "回傳筆數 1-10"}
             },
             "required": ["query"]
         }
     },
     {
         "name": "write_memory",
-        "description": "將使用者明確提供、值得日後使用的個人事實或偏好存入長期記憶。不要儲存猜測、臨時問題或第三方敏感資訊；不確定是否要記住時先詢問。",
+        "description": "存入使用者明確提供、值得日後使用的事實或偏好；不存猜測、臨時問題或第三方敏感資訊；不確定時先詢問。",
         "parameters": {
             "type": "object",
             "properties": {
-                "subject_id": {"type": "string", "description": "記憶主體，例如使用者或人物名稱"},
-                "event_id": {"type": "string", "description": "事件或分類代碼，例如 PERSONAL_PROFILE、PREFERENCE"},
+                "subject_id": {"type": "string", "description": "主體（使用者或人物名稱）"},
+                "event_id": {"type": "string", "description": "事件或分類代碼，如 PERSONAL_PROFILE、PREFERENCE"},
                 "relation": {"type": "string", "description": "主體與內容的關係"},
-                "value": {"type": "string", "description": "要保存的事實內容"},
-                "topic_id": {"type": "string", "description": "主題分類，預設 general"},
-                "modality": {"type": "string", "description": "確定程度或語氣，預設 已確定"},
-                "valid_from": {"type": "string", "description": "生效日期 YYYY-MM-DD；可省略"}
+                "value": {"type": "string", "description": "事實內容"},
+                "topic_id": {"type": "string", "description": "主題，預設 general"},
+                "modality": {"type": "string", "description": "確定程度，預設 已確定"},
+                "valid_from": {"type": "string", "description": "YYYY-MM-DD，可省略"}
             },
             "required": ["subject_id", "event_id", "relation", "value"]
         }
     },
     {
-        "name": "today",
-        "description": "取得現在日期時間",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-    },
-    {
         "name": "get_date_info",
-        "description": "查詢指定日期的星期、年月日、週數及距離今天的天數。未指定日期時查詢今天。",
+        "description": "查詢日期的星期、週數、距今天數及目前時間；省略日期即查今天。",
         "parameters": {
             "type": "object",
             "properties": {
-                "date": {"type": "string", "description": "日期 YYYY-MM-DD；省略代表今天"},
-                "timezone_name": {"type": "string", "description": "時區名稱，預設 Asia/Taipei"}
+                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "timezone_name": {"type": "string", "description": "預設 Asia/Taipei"}
             }
         }
     },
     {
         "name": "search_holidays",
-        "description": "查詢台灣或指定國家的節日與國定假日，可依年份、日期範圍或節日名稱篩選。台灣預設使用 TW。",
+        "description": "查詢節日與國定假日（預設台灣），可依年份、日期範圍或名稱篩選。",
         "parameters": {
             "type": "object",
             "properties": {
-                "year": {"type": "integer", "description": "查詢年份，例如 2026"},
-                "start_date": {"type": "string", "description": "起始日期 YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "結束日期 YYYY-MM-DD"},
+                "year": {"type": "integer", "description": "年份，如 2026"},
+                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
                 "keyword": {"type": "string", "description": "節日名稱關鍵字"},
-                "country": {"type": "string", "description": "國家/地區代碼，預設 TW"}
+                "country": {"type": "string", "description": "國家代碼，預設 TW"}
             }
         }
     },
     {
         "name": "calculate",
-        "description": "計算純數學算式，支援 +、-、*、/、//、%、**、括號及一元正負號；不支援變數或程式碼。",
+        "description": "計算純數學算式，支援 + - * / // % ** 與括號。",
         "parameters": {
             "type": "object",
             "properties": {
-                "expression": {"type": "string", "description": "要計算的數學算式"}
+                "expression": {"type": "string", "description": "算式"}
             },
             "required": ["expression"]
         }
@@ -185,6 +178,7 @@ def get_date_info(date: str | None = None,
         "day_of_year": target.timetuple().tm_yday,
         "is_weekend": target.weekday() >= 5,
         "days_from_today": (target - today).days,
+        "now": datetime.now(tz).strftime("%H:%M"),
     }
 
 
@@ -314,7 +308,7 @@ def execute_agent_tool(db_path: str, user_id: str, name: str,
         return search_memories(db_path, user_id, **arguments)
     if name == "write_memory":
         return write_memory(db_path, user_id, **arguments)
-    if name == "today":
+    if name == "today":  # 已從模型工具清單移除（由 get_date_info 取代），保留供舊呼叫端使用
         return get_today()
     if name == "get_date_info":
         return get_date_info(**arguments)

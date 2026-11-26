@@ -306,7 +306,10 @@ def main():
     )
     print(f"Mori 伺服器已啟動：http://127.0.0.1:{args.port}")
     print(f"聊天供應商：{args.chat_mode}（{initial_model}）")
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

@@ -397,3 +397,12 @@ POST /api/extract   {"text": "我昨天很累"}
 - 未帶入：`backend/gemini_chat.py`（已由 `model_router` 取代）、`mori_project` 的舊版資料庫與 `chat.db`、舊版 `index.html`、`database.py`／`services.py`。
 - 三份研究資料集兩邊完全相同，未做變更。
 - 下一步：把擷取結果轉成 `memories`／`memory_sources` 資料（長期記憶管理階段），並將 Groq 做成 `model_router` 的另一個 Adapter。
+
+## 降低 Token 用量
+
+- **固定開銷**：每次請求都會送系統提示與工具定義（約 1,100 tokens，原約 1,300）。工具描述已精簡，並移除與 `get_date_info` 重複的 `today` 工具（執行端仍保留相容）。
+- **Groq 預設低推理與輸出上限**：`openai/gpt-oss-*` 會自動帶 `reasoning_effort=low`，並設定 `max_completion_tokens=1024`。可用環境變數調整：`GROQ_REASONING_EFFORT`（空字串停用）、`GROQ_MAX_COMPLETION_TOKENS`（0 代表不限制）。其他供應商不受影響。
+- **歷史縮短**：每次只帶最近 6 則訊息、每則最多 1,000 字（`ModelRouter.HISTORY_MESSAGES`／`HISTORY_MAX_CHARS`）。
+- **簡短回覆**：系統提示要求預設 1～3 段。
+- **Prompt caching**：Groq 對 `gpt-oss-20b` 自動快取相同前綴，請保持系統提示與工具定義內容、順序穩定，不要把日期或使用者資訊放進系統提示。
+- `python test_model_tools.py --provider groq` 會印出每題與總計的輸入（含快取）、輸出（含推理）用量，可用來比較調整前後。

@@ -34,9 +34,33 @@ CASES = [
 ]
 
 
+def _num(obj, *names):
+    """安全取得巢狀屬性（供應商不一定回傳 details 欄位）。"""
+    for name in names:
+        obj = getattr(obj, name, None)
+        if obj is None:
+            return 0
+    return obj if isinstance(obj, int) else 0
+
+
 def run_case(router: ModelRouter, prompt: str):
-    """執行一題，回傳 (回答, 工具呼叫紀錄)。"""
+    """執行一題，回傳 (回答, 工具呼叫紀錄, token 用量)。"""
     calls: list[dict] = []
+    usage = {"requests": 0, "prompt": 0, "cached": 0, "completion": 0, "reasoning": 0}
+    adapter = router._adapter(router.provider, router.model)
+    real_chat = adapter.chat
+
+    def counting_chat(messages, tools=None):
+        response = real_chat(messages, tools=tools)
+        u = getattr(response, "usage", None)
+        usage["requests"] += 1
+        if u is not None:
+            usage["prompt"] += _num(u, "prompt_tokens")
+            usage["cached"] += _num(u, "prompt_tokens_details", "cached_tokens")
+            usage["completion"] += _num(u, "completion_tokens")
+            usage["reasoning"] += _num(u, "completion_tokens_details", "reasoning_tokens")
+        return response
+
     real = model_router.execute_agent_tool
 
     def spy(db_path, user_id, name, arguments):
@@ -44,9 +68,10 @@ def run_case(router: ModelRouter, prompt: str):
         calls.append({"name": name, "arguments": arguments, "result": result})
         return result
 
-    with patch.object(model_router, "execute_agent_tool", spy):
+    with patch.object(model_router, "execute_agent_tool", spy), \
+            patch.object(adapter, "chat", counting_chat):
         reply = router.generate([], prompt)
-    return reply, calls
+    return reply, calls, usage
 
 
 def check(expected_tool, expected_text, reply, calls) -> list[str]:
@@ -71,10 +96,11 @@ def run_live(provider: str, model: str | None) -> int:
     router = ModelRouter(provider, model)
     print(f"供應商：{router.provider}　模型：{router.model}\n")
     failed = 0
+    total = {"requests": 0, "prompt": 0, "cached": 0, "completion": 0, "reasoning": 0}
     for name, prompt, tool, text in CASES:
         start = time.perf_counter()
         try:
-            reply, calls = run_case(router, prompt)
+            reply, calls, usage = run_case(router, prompt)
         except GeminiChatError as exc:
             print(f"無法取得模型回覆：{exc}")
             return 2
@@ -83,13 +109,24 @@ def run_live(provider: str, model: str | None) -> int:
         print(f"[{'PASS' if not problems else 'FAIL'}] {name}  ({time.perf_counter() - start:.1f}s)")
         print(f"       呼叫工具：{used}")
         print(f"       回答：{reply[:100]!r}")
+        print(f"       用量：{_fmt_usage(usage)}")
+        for k in total:
+            total[k] += usage[k]
         for p in problems:
             print(f"       ✗ {p}")
         failed += bool(problems)
-    print(f"\n{len(CASES) - failed}/{len(CASES)} 通過")
+    print(f"\n總用量：{_fmt_usage(total)}")
+    print(f"{len(CASES) - failed}/{len(CASES)} 通過")
     if failed:
         print("提示：若 FAIL 在「沒有呼叫工具」，通常是模型本身不支援 Tool Calling，請換支援的模型。")
     return 1 if failed else 0
+
+
+def _fmt_usage(u: dict) -> str:
+    if not u["requests"] or not (u["prompt"] or u["completion"]):
+        return f"{u['requests']} 次請求（供應商未回傳 usage）"
+    return (f"{u['requests']} 次請求｜輸入 {u['prompt']}（快取 {u['cached']}）"
+            f"｜輸出 {u['completion']}（推理 {u['reasoning']}）｜合計 {u['prompt'] + u['completion']}")
 
 
 # ---- selftest：用腳本化的假模型驗證本程式的判斷邏輯，不連網 ----
@@ -129,7 +166,7 @@ def selftest() -> int:
         router.adapters["ollama:fake"] = _Scripted(lazy)
         results = []
         for name, prompt, tool, text in CASES:
-            reply, calls = run_case(router, prompt)
+            reply, calls, _ = run_case(router, prompt)
             results.append(not check(tool, text, reply, calls))
         passed = all(results) if want_pass else (not results[0] and not results[1] and results[2])
         print(f"selftest {'正常模型' if not lazy else '不呼叫工具的模型'}：{'OK' if passed else 'NG'}  {results}")

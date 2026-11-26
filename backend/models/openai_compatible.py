@@ -34,6 +34,9 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
         self.client = OpenAI(base_url=base_url or config["base_url"], api_key=key, timeout=timeout)
         super().__init__(model)
 
+    def _extra_kwargs(self) -> dict[str, Any]:
+        return {}
+
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None):
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -43,7 +46,8 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        # 不傳入供應商不一定支援的額外參數，提升跨供應商相容性。
+        # 預設不傳供應商不一定支援的額外參數；需要的供應商由子類別的 _extra_kwargs 提供。
+        kwargs.update(self._extra_kwargs())
         try:
             return self.client.chat.completions.create(**kwargs)
         except Exception as exc:
@@ -83,3 +87,20 @@ class GroqAdapter(OpenAICompatibleAdapter):
 
     def __init__(self, model: str, **kwargs):
         super().__init__("groq", model, **kwargs)
+
+    def _extra_kwargs(self) -> dict[str, Any]:
+        """降低 token 用量：gpt-oss 預設用低推理強度，並限制輸出上限。
+
+        GROQ_REASONING_EFFORT：low（預設）／medium／high；設為空字串可停用。
+        GROQ_MAX_COMPLETION_TOKENS：預設 1024；0 或空字串代表不限制。
+        （推理 tokens 也計入上限，調得太低可能導致沒有可顯示的回答。）
+        """
+        extra: dict[str, Any] = {}
+        effort = os.getenv("GROQ_REASONING_EFFORT", "low").strip()
+        if effort and self.model.startswith("openai/gpt-oss"):
+            # 用 extra_body 傳遞，不受 openai 套件版本是否已支援該欄位影響。
+            extra["extra_body"] = {"reasoning_effort": effort}
+        cap = os.getenv("GROQ_MAX_COMPLETION_TOKENS", "1024").strip()
+        if cap.isdigit() and int(cap) > 0:
+            extra["max_completion_tokens"] = int(cap)
+        return extra
