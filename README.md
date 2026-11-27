@@ -406,3 +406,43 @@ POST /api/extract   {"text": "我昨天很累"}
 - **簡短回覆**：系統提示要求預設 1～3 段。
 - **Prompt caching**：Groq 對 `gpt-oss-20b` 自動快取相同前綴，請保持系統提示與工具定義內容、順序穩定，不要把日期或使用者資訊放進系統提示。
 - `python test_model_tools.py --provider groq` 會印出每題與總計的輸入（含快取）、輸出（含推理）用量，可用來比較調整前後。
+
+
+## 記憶管線：批次擷取 → 長期記憶
+
+實作於 `backend/memory_pipeline.py`。聊天時不寫記憶，改由批次流程處理；原始訊息本來就完整保存，所以擷取漏掉的細節不會永久遺失。
+
+**觸發**：手動 `POST /api/memory/extract`；或啟動時加 `--auto-extract`，累積 8 則未處理訊息或最後一則閒置 10 分鐘就自動批次擷取（會呼叫 Groq，預設關閉）。問候與少於 4 字的訊息以規則略過，不呼叫模型。擷取失敗的訊息保持未處理，下次重試。
+
+**保守合併**（不自動覆蓋任何既有記憶）：
+
+| 情況 | 處理 |
+|---|---|
+| `不確定`／`待確認` | 不寫入記憶，放進待確認清單，問使用者「這樣正確嗎？」 |
+| 與目前有效記憶完全相同 | 不新增，只補一筆來源連結 |
+| 同一主體、事件、關係但內容不同 | 不覆蓋，放進待確認清單，問使用者「要更新成新的嗎？」 |
+| 其他（含 `意向`） | 新增記憶 |
+
+使用者回覆（`POST /api/memory/reviews/resolve`）：不確定項目可 `accept`（轉為已確定）或 `reject`；疑似更新可 `replace`（舊版轉為 historical 並設 `valid_to`，新增下一個版本）、`keep_both` 或 `reject`。
+
+**欄位對應**：`fact_type`→`topic_id`、`subject`→`subject_id`（「我」統一為「使用者」）、`event`→`event_id`（空值為 `GENERAL`）、`temporal_scope`→新欄位 `memories.temporal_scope`、`source_quote`→新欄位 `memory_sources.quote`、`time_expression`→`valid_from`（只換算今天／昨天／前天／明天／後天、`YYYY-MM-DD`、`M月D日`，其他說法退回訊息當天）。既有資料庫啟動時會自動補欄位。
+
+### 本地 Embedding
+
+預設不再用寫死的 8 維假向量做真實對話檢索。啟動時指定：
+
+```bash
+ollama pull bge-m3
+python app.py --chat-mode groq --embedding ollama --auto-extract
+```
+
+- `EMBEDDING_PROVIDER`：`ollama`（本地，預設模型 `bge-m3`，可用 `OLLAMA_EMBEDDING_MODEL` 更換、`OLLAMA_HOST` 指定位址）、`openai` 或 `mock`。未設定時維持舊行為（`MOCK_MODE=false` 才啟用真實向量）。
+- 寫入記憶時會記錄實際使用的模型名稱；檢索時只比較同一模型產生的向量，不同模型的資料不會混用。
+- Ollama 沒啟動或模型沒下載時不會中斷：寫入的記憶標為 `none`，檢索退化為純 BM25 關鍵字；服務恢復後呼叫 `POST /api/memory/reindex` 補算。切換 embedding 模型後也請執行一次。
+
+### 已知限制
+
+- 「同一主體、事件、關係、不同內容」的判斷很保守，像「喜歡咖啡」與「喜歡茶」這類可以並存的偏好也會被問一次（可選 `keep_both`）。
+- `write_memory` 工具（使用者明確要求「記住」）仍未記錄來源訊息，也尚未套用 `temporal_scope`。
+- 擷取準確率尚未量化；`source_quote` 只驗證原文存在，不保證語意正確。
+- 待確認清單目前只有 API，前端尚未提供介面。

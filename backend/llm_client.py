@@ -44,29 +44,96 @@ def tokenize_chinese(text: str) -> List[str]:
         return tokens[:24]
 
 
+class EmbeddingError(RuntimeError):
+    """向量服務無法使用（未啟動、模型未下載、逾時等）。"""
+
+
+def embedding_provider() -> str:
+    """決定向量來源：mock／ollama（本地）／openai。
+
+    EMBEDDING_PROVIDER 明確指定時優先；否則沿用舊行為：
+    MOCK_MODE=false 時有 OPENAI_API_KEY 用 openai，沒有則用本地 ollama；其餘為 mock。
+    """
+    provider = os.environ.get("EMBEDDING_PROVIDER", "").strip().lower()
+    if provider in ("mock", "ollama", "openai"):
+        return provider
+    if os.environ.get("MOCK_MODE", "true").lower() == "false":
+        return "openai" if os.environ.get("OPENAI_API_KEY", "").strip() else "ollama"
+    return "mock"
+
+
+def embedding_model_name() -> str:
+    """寫入 memory_search.embedding_model 的實際模型名稱，用來避免不同模型的向量被混用。"""
+    provider = embedding_provider()
+    if provider == "ollama":
+        return "ollama:" + os.environ.get("OLLAMA_EMBEDDING_MODEL", "bge-m3")
+    if provider == "openai":
+        return os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small")
+    return "mock-8d"
+
+
+def _normalize(vec: List[float]) -> List[float]:
+    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [round(x / norm, 6) for x in vec]
+
+
+def _post_json(url: str, body: dict, headers: dict | None = None, timeout: float = 20) -> dict:
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # 連線失敗、逾時、HTTP 錯誤、格式錯誤一律轉成 EmbeddingError
+        raise EmbeddingError(f"向量服務呼叫失敗：{type(exc).__name__}") from exc
+
+
 def get_embedding(text: str) -> List[float]:
-    """取得文字向量表示（支援 OpenAI Embedding API 或內建 8 維語意特徵向量）"""
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    mock_mode = os.environ.get("MOCK_MODE", "true").lower() != "false"
+    """取得文字向量。本地 Ollama（預設 bge-m3，需先 `ollama pull bge-m3`）、OpenAI 或 mock。
 
-    if api_key and not mock_mode:
-        req = urllib.request.Request(
+    失敗時拋出 EmbeddingError；需要容錯的呼叫端請改用 safe_embedding。
+    """
+    provider = embedding_provider()
+    if provider == "ollama":
+        host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        payload = _post_json(f"{host}/api/embed", {
+            "model": os.environ.get("OLLAMA_EMBEDDING_MODEL", "bge-m3"),
+            "input": text,
+        })
+        try:
+            return _normalize(payload["embeddings"][0])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise EmbeddingError("Ollama 回傳的向量格式不正確。") from exc
+    if provider == "openai":
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise EmbeddingError("尚未設定 OPENAI_API_KEY。")
+        payload = _post_json(
             "https://api.openai.com/v1/embeddings",
-            data=json.dumps({
-                "model": os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small"),
-                "input": text
-            }).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}"
-            }
+            {"model": os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small"), "input": text},
+            {"Authorization": f"Bearer {api_key}"}, timeout=15,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            vec = payload["data"][0]["embedding"]
-            norm = math.sqrt(sum(x * x for x in vec)) or 1.0
-            return [round(x / norm, 6) for x in vec]
+        try:
+            return _normalize(payload["data"][0]["embedding"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise EmbeddingError("OpenAI 回傳的向量格式不正確。") from exc
+    return _mock_embedding(text)
 
+
+def safe_embedding(text: str) -> tuple[List[float], str]:
+    """回傳 (向量, 模型名稱)。向量服務失敗時回傳 ([], "none")，讓呼叫端降級為純關鍵字檢索。
+
+    "none" 的資料之後可由 reindex_embeddings 補算。
+    """
+    try:
+        return get_embedding(text), embedding_model_name()
+    except EmbeddingError:
+        return [], "none"
+
+
+def _mock_embedding(text: str) -> List[float]:
+    """內建 8 維語意特徵向量：依原測試資料集（小安、阿哲、看展等）手寫規則，不適用於真實對話。"""
     # 內建可解釋繁體中文語意向量 (8 維度)
     v = [0.05] * 8
     if re.search(r"日期|哪天|幾號|月|日|時候|原先|原本|改期|星期|每週", text):

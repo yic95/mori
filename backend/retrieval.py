@@ -14,7 +14,7 @@ import math
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from .database import db_fetch_memory_search_rows, db_fetch_recurrences
-from .llm_client import tokenize_chinese, get_embedding
+from .llm_client import tokenize_chinese, safe_embedding
 
 
 def cosine_similarity(v1: List[float], v2: List[float]) -> float:
@@ -66,7 +66,8 @@ def hybrid_search(
     if not user_id:
         raise ValueError("缺少登入使用者識別。")
     q_tokens = tokenize_chinese(query_text)
-    q_vec = get_embedding(query_text)
+    # 向量服務失敗時 q_vec 為空，退化為純 BM25；不同模型的向量不互相比較。
+    q_vec, q_model = safe_embedding(query_text)
 
     rows = db_fetch_memory_search_rows(db_path, user_id)
 
@@ -94,7 +95,8 @@ def hybrid_search(
                 denom = tf + k1 * (1.0 - b + b * (len(d["tokens"]) / max(1.0, avgdl)))
                 bm25_score += idf * ((tf * (k1 + 1.0)) / denom)
         d["bm25"] = round(max(0.0, bm25_score), 4)
-        d["cosine"] = cosine_similarity(q_vec, d["vec"])
+        comparable = bool(q_vec) and d.get("embedding_model") == q_model
+        d["cosine"] = cosine_similarity(q_vec, d["vec"]) if comparable else 0.0
 
     # 兩路各取前 20 筆計算名次
     bm25_sorted = sorted(docs, key=lambda x: (-x["bm25"], x["id"]))
@@ -103,7 +105,8 @@ def hybrid_search(
 
     vec_sorted = sorted(docs, key=lambda x: (-x["cosine"], x["id"]))
     for idx, d in enumerate(vec_sorted):
-        d["vec_rank"] = idx + 1
+        # 沒有可比較向量（cosine=0）的記憶不參與向量排名，避免以 id 排序製造假名次
+        d["vec_rank"] = idx + 1 if d["cosine"] > 0 else len(docs) + 1000
 
     # RRF 排名倒數加總：score(m) = Σ 1/(60 + rank(m))
     for d in docs:

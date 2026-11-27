@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS memories (
     valid_from TEXT,
     valid_to TEXT,
     recorded_at TEXT NOT NULL,
+    temporal_scope TEXT NOT NULL DEFAULT '未知',
     PRIMARY KEY (id, user_id),
     UNIQUE (user_id, logical_id, version),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS memory_sources (
     user_id TEXT NOT NULL,
     memory_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
+    quote TEXT,
     PRIMARY KEY (user_id, memory_id, message_id),
     FOREIGN KEY (memory_id, user_id)
         REFERENCES memories(id, user_id) ON DELETE CASCADE,
@@ -185,6 +187,37 @@ CREATE TABLE IF NOT EXISTS memory_recurrences (
 );
 CREATE INDEX IF NOT EXISTS idx_recurrences_user_memory
     ON memory_recurrences(user_id, memory_id);
+
+CREATE TABLE IF NOT EXISTS extraction_state (
+    user_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('done', 'skipped')),
+    facts_found INTEGER NOT NULL DEFAULT 0,
+    processed_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, message_id),
+    FOREIGN KEY (message_id, user_id)
+        REFERENCES messages(id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS memory_reviews (
+    id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('uncertain', 'update_suspect')),
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK(status IN ('open', 'accepted', 'replaced', 'kept_both', 'rejected')),
+    question TEXT NOT NULL,
+    candidate_json TEXT NOT NULL,
+    existing_memory_id TEXT,
+    source_message_id TEXT,
+    quote TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    PRIMARY KEY (id, user_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_user_status
+    ON memory_reviews(user_id, status, created_at);
 """
 
 # 舊程式相容名稱；聊天資料表不再使用另一個 DB。
@@ -193,7 +226,7 @@ CHAT_SCHEMA_SQL = SCHEMA_SQL
 _USER_TABLES = (
     "conversations", "messages", "memories", "memory_sources", "notes",
     "note_claims", "claim_refs", "revisions", "memory_search",
-    "memory_recurrences",
+    "memory_recurrences", "extraction_state", "memory_reviews",
 )
 
 
@@ -299,12 +332,21 @@ def _migrate_user_columns(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _ensure_added_columns(conn: sqlite3.Connection) -> None:
+    """既有資料庫補上後來新增的欄位（CREATE TABLE IF NOT EXISTS 不會改舊表）。"""
+    if "temporal_scope" not in _columns(conn, "memories"):
+        conn.execute("ALTER TABLE memories ADD COLUMN temporal_scope TEXT NOT NULL DEFAULT '未知'")
+    if "quote" not in _columns(conn, "memory_sources"):
+        conn.execute("ALTER TABLE memory_sources ADD COLUMN quote TEXT")
+
+
 def init_db(db_path: str | None = None, *, schema: str | None = None) -> None:
     """初始化單一 DB。先 users，再 sessions，再建立所有 user_id 業務資料表。"""
     with get_connection(db_path) as conn:
         _execute_script(conn, AUTH_SCHEMA_SQL)
         _migrate_user_columns(conn)
         _execute_script(conn, SCHEMA_SQL)
+        _ensure_added_columns(conn)
 
 
 # ---------------------------------------------------------------------
@@ -476,7 +518,7 @@ def db_save_chat_turn(db_path: str | None, user_id: str, session_id: str,
 
 
 def db_store_memory(db_path: str | None, user_id: str, memory: dict,
-                    search_record: dict) -> dict:
+                    search_record: dict, sources: list[dict] | None = None) -> dict:
     """以單一交易寫入一筆使用者記憶及其搜尋索引。"""
     init_db(db_path)
     with get_connection(db_path) as conn:
@@ -492,13 +534,19 @@ def db_store_memory(db_path: str | None, user_id: str, memory: dict,
                 """INSERT INTO memories (
                    id, user_id, logical_id, version, topic_id, subject_id,
                    event_id, relation, value, modality, status, valid_from,
-                   valid_to, recorded_at
-                   ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'current', ?, NULL, ?)""",
+                   valid_to, recorded_at, temporal_scope
+                   ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'current', ?, NULL, ?, ?)""",
                 (memory["id"], user_id, memory["logical_id"], memory["topic_id"],
                  memory["subject_id"], memory["event_id"], memory["relation"],
                  memory["value"], memory["modality"], memory["valid_from"],
-                 memory["recorded_at"]),
+                 memory["recorded_at"], memory.get("temporal_scope", "未知")),
             )
+            for src in sources or []:
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_sources (user_id, memory_id, message_id, quote) "
+                    "VALUES (?, ?, ?, ?)",
+                    (user_id, memory["id"], src["message_id"], src.get("quote")),
+                )
             conn.execute(
                 """INSERT INTO memory_search (
                    user_id, memory_id, search_text, text_hash, tokens_json,
@@ -520,7 +568,8 @@ def db_store_memory(db_path: str | None, user_id: str, memory: dict,
 def db_fetch_memory_search_rows(db_path: str | None, user_id: str):
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            """SELECT m.*, ms.search_text, ms.text_hash, ms.tokens_json, ms.vector_json
+            """SELECT m.*, ms.search_text, ms.text_hash, ms.tokens_json, ms.vector_json,
+                      ms.embedding_model, ms.dimension
                FROM memories AS m
                INNER JOIN memory_search AS ms
                  ON m.id = ms.memory_id AND m.user_id = ms.user_id
@@ -802,10 +851,11 @@ def db_commit_correction(
                     """INSERT INTO memory_search (
                        user_id, memory_id, search_text, text_hash, tokens_json, vector_json,
                        embedding_model, dimension, prep_version
-                       ) VALUES (?, ?, ?, ?, ?, ?, 'text-embedding-3-small', ?, 'jieba-v1')""",
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'jieba-v1')""",
                     (user_id, new_memory_id, search_data["search_text"],
                      search_data["text_hash"], search_data["tokens_json"],
-                     search_data["vector_json"], search_data["dimension"]),
+                     search_data["vector_json"],
+                     search_data.get("embedding_model", "mock-8d"), search_data["dimension"]),
                 )
                 conn.execute(
                     "INSERT INTO memory_sources (user_id, memory_id, message_id) VALUES (?, ?, ?)",
@@ -886,3 +936,207 @@ def db_eval_claim(db_path: str | None, user_id: str, claim_id: str):
             (user_id, claim_id),
         ).fetchone()
         return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------
+# 批次擷取：待處理訊息、處理狀態、待確認清單、記憶版本更新
+# ---------------------------------------------------------------------
+
+def db_pending_user_messages(db_path: str | None, user_id: str, limit: int = 200):
+    """尚未擷取的使用者訊息（依時間排序）。"""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT m.id, m.session_id, m.text, m.sent_at
+               FROM messages AS m
+               INNER JOIN users AS u ON u.id = m.user_id
+               WHERE m.user_id = ? AND m.role = 'user' AND u.is_active = 1
+                 AND NOT EXISTS (
+                   SELECT 1 FROM extraction_state AS e
+                   WHERE e.user_id = m.user_id AND e.message_id = m.id)
+               ORDER BY m.sent_at, m.id LIMIT ?""",
+            (user_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_users_with_pending_messages(db_path: str | None):
+    """每位有待擷取訊息的使用者：未處理則數與最後一則的時間。"""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT m.user_id AS user_id, COUNT(*) AS pending, MAX(m.sent_at) AS last_sent_at
+               FROM messages AS m
+               INNER JOIN users AS u ON u.id = m.user_id AND u.is_active = 1
+               WHERE m.role = 'user' AND NOT EXISTS (
+                   SELECT 1 FROM extraction_state AS e
+                   WHERE e.user_id = m.user_id AND e.message_id = m.id)
+               GROUP BY m.user_id""",
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_mark_messages_extracted(db_path: str | None, user_id: str,
+                               rows: list[tuple[str, str, int]], processed_at: str) -> None:
+    """rows: (message_id, 'done' | 'skipped', 擷取到的資訊筆數)。"""
+    with get_connection(db_path) as conn:
+        conn.executemany(
+            """INSERT OR REPLACE INTO extraction_state
+               (user_id, message_id, status, facts_found, processed_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            [(user_id, mid, status, found, processed_at) for mid, status, found in rows],
+        )
+
+
+def db_find_current_memories(db_path: str | None, user_id: str, subject_id: str,
+                             event_id: str, relation: str):
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT m.* FROM memories AS m
+               INNER JOIN users AS u ON u.id = m.user_id
+               WHERE m.user_id = ? AND u.is_active = 1 AND m.status = 'current'
+                 AND m.subject_id = ? AND m.event_id = ? AND m.relation = ?
+               ORDER BY m.recorded_at""",
+            (user_id, subject_id, event_id, relation),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_get_memory(db_path: str | None, user_id: str, memory_id: str):
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM memories WHERE user_id = ? AND id = ?", (user_id, memory_id)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def db_add_memory_source(db_path: str | None, user_id: str, memory_id: str,
+                         message_id: str, quote: str | None = None) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_sources (user_id, memory_id, message_id, quote) "
+            "VALUES (?, ?, ?, ?)",
+            (user_id, memory_id, message_id, quote),
+        )
+
+
+def db_insert_review(db_path: str | None, user_id: str, review: dict) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """INSERT INTO memory_reviews
+               (id, user_id, kind, status, question, candidate_json,
+                existing_memory_id, source_message_id, quote, created_at)
+               VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)""",
+            (review["id"], user_id, review["kind"], review["question"],
+             review["candidate_json"], review.get("existing_memory_id"),
+             review.get("source_message_id"), review.get("quote"), review["created_at"]),
+        )
+
+
+def db_list_reviews(db_path: str | None, user_id: str, status: str | None = "open"):
+    with get_connection(db_path) as conn:
+        sql = """SELECT r.* FROM memory_reviews AS r
+                 INNER JOIN users AS u ON u.id = r.user_id
+                 WHERE r.user_id = ? AND u.is_active = 1"""
+        params: list = [user_id]
+        if status:
+            sql += " AND r.status = ?"
+            params.append(status)
+        sql += " ORDER BY r.created_at, r.id"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def db_get_review(db_path: str | None, user_id: str, review_id: str):
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM memory_reviews WHERE user_id = ? AND id = ?", (user_id, review_id)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def db_resolve_review(db_path: str | None, user_id: str, review_id: str,
+                      status: str, resolved_at: str) -> bool:
+    """只會把 open 的項目改成已處理；回傳是否真的更新（避免重複處理）。"""
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """UPDATE memory_reviews SET status = ?, resolved_at = ?
+               WHERE user_id = ? AND id = ? AND status = 'open'""",
+            (status, resolved_at, user_id, review_id),
+        )
+        return cur.rowcount == 1
+
+
+def db_replace_memory_version(db_path: str | None, user_id: str, old_memory_id: str,
+                              new_memory: dict, search_record: dict,
+                              sources: list[dict] | None = None) -> dict:
+    """單一交易：舊版改為 historical 並設定 valid_to，新增同 logical_id 的下一個版本。"""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute(
+                """SELECT m.* FROM memories AS m
+                   INNER JOIN users AS u ON u.id = m.user_id
+                   WHERE m.user_id = ? AND m.id = ? AND m.status = 'current' AND u.is_active = 1""",
+                (user_id, old_memory_id),
+            ).fetchone()
+            if not old:
+                raise ValueError("找不到可更新的目前有效記憶。")
+            version = old["version"] + 1
+            conn.execute(
+                "UPDATE memories SET status = 'historical', valid_to = ? WHERE user_id = ? AND id = ?",
+                (new_memory["valid_from"], user_id, old_memory_id),
+            )
+            conn.execute(
+                """INSERT INTO memories (
+                   id, user_id, logical_id, version, topic_id, subject_id,
+                   event_id, relation, value, modality, status, valid_from,
+                   valid_to, recorded_at, temporal_scope
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'current', ?, NULL, ?, ?)""",
+                (new_memory["id"], user_id, old["logical_id"], version, new_memory["topic_id"],
+                 new_memory["subject_id"], new_memory["event_id"], new_memory["relation"],
+                 new_memory["value"], new_memory["modality"], new_memory["valid_from"],
+                 new_memory["recorded_at"], new_memory.get("temporal_scope", "未知")),
+            )
+            conn.execute(
+                """INSERT INTO memory_search (
+                   user_id, memory_id, search_text, text_hash, tokens_json,
+                   vector_json, embedding_model, dimension, prep_version
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, new_memory["id"], search_record["search_text"],
+                 search_record["text_hash"], search_record["tokens_json"],
+                 search_record["vector_json"], search_record["embedding_model"],
+                 search_record["dimension"], search_record["prep_version"]),
+            )
+            for src in sources or []:
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_sources (user_id, memory_id, message_id, quote) "
+                    "VALUES (?, ?, ?, ?)",
+                    (user_id, new_memory["id"], src["message_id"], src.get("quote")),
+                )
+            conn.commit()
+            return {**new_memory, "user_id": user_id, "logical_id": old["logical_id"],
+                    "version": version, "status": "current", "valid_to": None}
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def db_memories_needing_embedding(db_path: str | None, user_id: str | None, model_name: str):
+    """embedding_model 與目前設定不同（或補算失敗標為 none）的記憶，供重新建立向量。"""
+    with get_connection(db_path) as conn:
+        sql = """SELECT ms.user_id, ms.memory_id, ms.search_text
+                 FROM memory_search AS ms WHERE ms.embedding_model != ?"""
+        params: list = [model_name]
+        if user_id:
+            sql += " AND ms.user_id = ?"
+            params.append(user_id)
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def db_update_memory_embedding(db_path: str | None, user_id: str, memory_id: str,
+                               vector_json: str, embedding_model: str, dimension: int) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """UPDATE memory_search SET vector_json = ?, embedding_model = ?, dimension = ?
+               WHERE user_id = ? AND memory_id = ?""",
+            (vector_json, embedding_model, dimension, user_id, memory_id),
+        )

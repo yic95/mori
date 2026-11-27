@@ -13,12 +13,18 @@
 - POST /notes/organize        -> 整理本次聊天範圍並累積至主題筆記
 - POST /corrections/preview   -> 選取筆記句子提出修正，產生原因判讀、有效期間與前後差異預覽
 - POST /corrections/confirm   -> 帶入 preview_id 與 request_id，於同一短交易原子提交更新
+- POST /api/memory/extract     -> 需登入；擷取尚未處理的訊息並保守合併進長期記憶
+- GET  /api/memory/reviews     -> 需登入；列出待使用者確認的項目（不確定的資訊、疑似更新）
+- POST /api/memory/reviews/resolve -> 需登入；回覆待確認項目（accept/replace/keep_both/reject）
+- POST /api/memory/reindex     -> 需登入；切換 embedding 模型後重建本帳號記憶的向量
 - POST /api/extract           -> 需登入；以 Groq Structured Output 擷取聊天文字的結構化資訊（不寫入記憶）
 - POST /api/import_case       -> 一鍵將 JSON 測試案例匯入 SQLite（免手動逐筆輸入！）
 """
 
 import json
 import argparse
+import os
+import threading
 from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -28,6 +34,8 @@ from backend.chat import load_messages, save_chat_turn
 # from backend.gemini_chat import GeminiChatError
 from backend.model_router import ModelRouter, GeminiChatError
 from backend.agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
+from backend.memory_pipeline import (PipelineUnavailable, list_open_reviews, process_due_users,
+                                     reindex_embeddings, resolve_review, run_extraction_batch)
 try:  # 擷取模組需要 pydantic；未安裝時伺服器仍可啟動，只有 /api/extract 不可用
     from backend.extraction import ExtractionError, extract_facts
 except ImportError:
@@ -109,6 +117,10 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/tools":
             self._send_json({"status": "ok", "tools": AGENT_TOOL_DEFINITIONS})
+            return
+
+        if parsed.path == "/api/memory/reviews":
+            self._send_json({"status": "ok", "reviews": list_open_reviews(db_path, user["id"])})
             return
 
         if parsed.path == "/api/chat/status":
@@ -197,8 +209,23 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": "ok", "messages": messages})
                 return
 
+            if parsed.path == "/api/memory/extract":
+                # 手動觸發（例如使用者結束對話）：擷取尚未處理的訊息並保守合併進長期記憶。
+                self._send_json({"status": "ok", **run_extraction_batch(db_path, user["id"])})
+                return
+
+            if parsed.path == "/api/memory/reviews/resolve":
+                self._send_json(resolve_review(db_path, user["id"], payload.get("id", ""),
+                                               payload.get("action", "")))
+                return
+
+            if parsed.path == "/api/memory/reindex":
+                # 切換 embedding 模型後，為本帳號的記憶重新建立向量。
+                self._send_json({"status": "ok", **reindex_embeddings(db_path, user["id"])})
+                return
+
             if parsed.path == "/api/extract":
-                # 只回傳結構化結果，不寫入長期記憶（擷取結果轉記憶屬下一階段）。
+                # 只回傳結構化結果、不寫入記憶（預覽用）；寫入請用 /api/memory/extract。
                 if extract_facts is None:
                     raise ExtractionError("尚未安裝 pydantic／groq，請先執行 pip install -r requirements.txt。")
                 result = extract_facts(payload.get("text", ""))
@@ -261,7 +288,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": f"Unknown endpoint {parsed.path}"}, status=404)
-        except ExtractionError as e:
+        except (ExtractionError, PipelineUnavailable) as e:
             self._send_json({"status": "error", "message": str(e)}, status=e.status)
         except GeminiChatError as e:
             self._send_json({"status": "error", "message": str(e)}, status=e.status)
@@ -269,6 +296,20 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "error", "message": str(e)}, status=400)
         except Exception:
             self._send_json({"status": "error", "message": "伺服器處理失敗。請檢查終端機與後端設定。"}, status=500)
+
+
+def _auto_extract_loop(db_path: str, interval: float = 60.0) -> None:
+    """背景掃描：對達到觸發條件的使用者執行批次擷取。單次失敗不影響下一輪。"""
+    stop = threading.Event()
+    while not stop.wait(interval):
+        try:
+            for item in process_due_users(db_path):
+                print(f"[auto-extract] {item['reason']}：{item['summary']}")
+        except PipelineUnavailable as exc:
+            print(f"[auto-extract] 已停用：{exc}")
+            return
+        except Exception as exc:
+            print(f"[auto-extract] 本輪失敗：{type(exc).__name__}")
 
 
 def main():
@@ -288,7 +329,13 @@ def main():
                         help="Gemini 失敗或逾時時使用的本地備援模型")
     parser.add_argument("--gemini-timeout", type=float, default=10.0,
                         help="Gemini 等待秒數，超時後切換本地模型（預設 10 秒）")
+    parser.add_argument("--embedding", choices=("mock", "ollama", "openai"), default=None,
+                        help="記憶檢索的向量來源（預設沿用環境變數；建議 ollama，本地 bge-m3）")
+    parser.add_argument("--auto-extract", action="store_true",
+                        help="背景自動擷取：累積 8 則或閒置 10 分鐘就批次擷取（會呼叫 Groq）")
     args = parser.parse_args()
+    if args.embedding:
+        os.environ["EMBEDDING_PROVIDER"] = args.embedding
 
     # 帳號、Session、聊天、記憶與筆記共用唯一 SQLite 檔案。
     init_db(DB_PATH)
@@ -304,12 +351,12 @@ def main():
         fallback_ollama_model=args.fallback_ollama_model,
         gemini_timeout_seconds=args.gemini_timeout,
     )
+    if args.auto_extract:
+        threading.Thread(target=_auto_extract_loop, args=(DB_PATH,), daemon=True).start()
+        print("已啟用背景自動擷取（每 60 秒檢查一次）")
     print(f"Mori 伺服器已啟動：http://127.0.0.1:{args.port}")
     print(f"聊天供應商：{args.chat_mode}（{initial_model}）")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    server.serve_forever()
 
 
 if __name__ == "__main__":

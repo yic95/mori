@@ -10,7 +10,7 @@ from .database import (
     db_import_case_rows, db_get_correction_context, db_get_revision,
     db_commit_correction, build_search_text, compute_text_hash,
 )
-from .llm_client import tokenize_chinese, get_embedding
+from .llm_client import tokenize_chinese, safe_embedding
 
 PREVIEW_DRAFTS: Dict[str, Dict[str, Any]] = {}
 
@@ -23,13 +23,13 @@ def import_case_to_db(
     search_records = {}
     for mem in case_data.get("memories", []):
         search_text = build_search_text(mem)
-        vector = get_embedding(search_text)
+        vector, model_name = safe_embedding(search_text)
         search_records[mem["id"]] = {
             "search_text": search_text,
             "text_hash": compute_text_hash(search_text),
             "tokens_json": json.dumps(tokenize_chinese(search_text), ensure_ascii=False),
             "vector_json": json.dumps(vector),
-            "embedding_model": "text-embedding-3-small",
+            "embedding_model": model_name,
             "dimension": len(vector),
             "prep_version": "jieba-v1",
         }
@@ -192,12 +192,13 @@ def confirm_correction_commit(
         f"關係：{draft['after']['relation']}；值：{draft['after']['value']}；"
         f"語氣：{draft['after']['modality']}"
     )
-    vector = get_embedding(search_text)
+    vector, embedding_model = safe_embedding(search_text)
     search_data = {
         "search_text": search_text,
         "text_hash": compute_text_hash(search_text),
         "tokens_json": json.dumps(tokenize_chinese(search_text), ensure_ascii=False),
         "vector_json": json.dumps(vector),
+        "embedding_model": embedding_model,
         "dimension": len(vector),
     }
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

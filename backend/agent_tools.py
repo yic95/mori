@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
 from .database import db_store_memory, build_search_text, compute_text_hash
-from .llm_client import tokenize_chinese, get_embedding
+from .llm_client import tokenize_chinese, safe_embedding
 from .retrieval import hybrid_search
 
 # 工具定義每次請求都會送給模型，描述越短越省 token；順序與內容也請保持穩定，
@@ -138,13 +138,13 @@ def write_memory(db_path: str, user_id: str, subject_id: str, event_id: str,
         "recorded_at": now,
     }
     search_text = build_search_text(memory)
-    vector = get_embedding(search_text)
+    vector, embedding_model = safe_embedding(search_text)
     search_record = {
         "search_text": search_text,
         "text_hash": compute_text_hash(search_text),
         "tokens_json": json.dumps(tokenize_chinese(search_text), ensure_ascii=False),
         "vector_json": json.dumps(vector),
-        "embedding_model": "text-embedding-3-small",
+        "embedding_model": embedding_model,
         "dimension": len(vector),
         "prep_version": "jieba-v1",
     }
