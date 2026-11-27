@@ -31,7 +31,6 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
 from backend.chat import load_messages, save_chat_turn
-# from backend.gemini_chat import GeminiChatError
 from backend.model_router import ModelRouter, GeminiChatError
 from backend.agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
 from backend.memory_pipeline import (PipelineUnavailable, list_open_reviews, process_due_users,
