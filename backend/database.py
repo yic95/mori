@@ -205,7 +205,7 @@ CREATE TABLE IF NOT EXISTS memory_reviews (
     user_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('uncertain', 'update_suspect')),
     status TEXT NOT NULL DEFAULT 'open'
-        CHECK(status IN ('open', 'accepted', 'replaced', 'kept_both', 'rejected')),
+        CHECK(status IN ('open', 'accepted', 'replaced', 'corrected', 'kept_both', 'rejected')),
     question TEXT NOT NULL,
     candidate_json TEXT NOT NULL,
     existing_memory_id TEXT,
@@ -218,6 +218,35 @@ CREATE TABLE IF NOT EXISTS memory_reviews (
 );
 CREATE INDEX IF NOT EXISTS idx_reviews_user_status
     ON memory_reviews(user_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS claim_message_refs (
+    user_id TEXT NOT NULL,
+    claim_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, claim_id, message_id),
+    FOREIGN KEY (claim_id, user_id)
+        REFERENCES note_claims(claim_id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (message_id, user_id)
+        REFERENCES messages(id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS diary_entries (
+    user_id TEXT NOT NULL,
+    entry_date TEXT NOT NULL,
+    note_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    memory_count INTEGER NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1,
+    generator TEXT NOT NULL,
+    dropped_sentences INTEGER NOT NULL DEFAULT 0,
+    generated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, entry_date),
+    FOREIGN KEY (note_id, user_id)
+        REFERENCES notes(note_id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
 """
 
 # 舊程式相容名稱；聊天資料表不再使用另一個 DB。
@@ -227,6 +256,7 @@ _USER_TABLES = (
     "conversations", "messages", "memories", "memory_sources", "notes",
     "note_claims", "claim_refs", "revisions", "memory_search",
     "memory_recurrences", "extraction_state", "memory_reviews",
+    "claim_message_refs", "diary_entries",
 )
 
 
@@ -340,6 +370,20 @@ def _ensure_added_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memory_sources ADD COLUMN quote TEXT")
 
 
+def _migrate_reviews_check(conn: sqlite3.Connection) -> None:
+    """舊版 memory_reviews 的 status CHECK 不含 'corrected'；重建資料表（量很小）。"""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_reviews'"
+    ).fetchone()
+    if not row or "'corrected'" in row["sql"]:
+        return
+    conn.execute("ALTER TABLE memory_reviews RENAME TO _mori_old_memory_reviews")
+    conn.execute("DROP INDEX IF EXISTS idx_reviews_user_status")
+    _execute_script(conn, SCHEMA_SQL)
+    conn.execute("INSERT INTO memory_reviews SELECT * FROM _mori_old_memory_reviews")
+    conn.execute("DROP TABLE _mori_old_memory_reviews")
+
+
 def init_db(db_path: str | None = None, *, schema: str | None = None) -> None:
     """初始化單一 DB。先 users，再 sessions，再建立所有 user_id 業務資料表。"""
     with get_connection(db_path) as conn:
@@ -347,6 +391,7 @@ def init_db(db_path: str | None = None, *, schema: str | None = None) -> None:
         _migrate_user_columns(conn)
         _execute_script(conn, SCHEMA_SQL)
         _ensure_added_columns(conn)
+        _migrate_reviews_check(conn)
 
 
 # ---------------------------------------------------------------------
@@ -1066,8 +1111,15 @@ def db_resolve_review(db_path: str | None, user_id: str, review_id: str,
 
 def db_replace_memory_version(db_path: str | None, user_id: str, old_memory_id: str,
                               new_memory: dict, search_record: dict,
-                              sources: list[dict] | None = None) -> dict:
-    """單一交易：舊版改為 historical 並設定 valid_to，新增同 logical_id 的下一個版本。"""
+                              sources: list[dict] | None = None, mode: str = "successor") -> dict:
+    """單一交易：新增同 logical_id 的下一個版本。
+
+    mode="successor"（狀態改變）：舊版改為 historical 並設 valid_to，新版從 new_memory["valid_from"] 起生效。
+    mode="correct"（理解錯誤）：舊版標為 corrected（檢索排除），新版沿用舊版的 valid_from，
+        因為更正的是「當時就理解錯了」，不是之後才改變。
+    """
+    if mode not in ("successor", "correct"):
+        raise ValueError("不支援的更新類型。")
     init_db(db_path)
     with get_connection(db_path) as conn:
         try:
@@ -1081,10 +1133,17 @@ def db_replace_memory_version(db_path: str | None, user_id: str, old_memory_id: 
             if not old:
                 raise ValueError("找不到可更新的目前有效記憶。")
             version = old["version"] + 1
-            conn.execute(
-                "UPDATE memories SET status = 'historical', valid_to = ? WHERE user_id = ? AND id = ?",
-                (new_memory["valid_from"], user_id, old_memory_id),
-            )
+            if mode == "correct":
+                new_memory = {**new_memory, "valid_from": old["valid_from"] or new_memory["valid_from"]}
+                conn.execute(
+                    "UPDATE memories SET status = 'corrected' WHERE user_id = ? AND id = ?",
+                    (user_id, old_memory_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE memories SET status = 'historical', valid_to = ? WHERE user_id = ? AND id = ?",
+                    (new_memory["valid_from"], user_id, old_memory_id),
+                )
             conn.execute(
                 """INSERT INTO memories (
                    id, user_id, logical_id, version, topic_id, subject_id,
@@ -1140,3 +1199,165 @@ def db_update_memory_embedding(db_path: str | None, user_id: str, memory_id: str
                WHERE user_id = ? AND memory_id = ?""",
             (vector_json, embedding_model, dimension, user_id, memory_id),
         )
+
+
+# ---------------------------------------------------------------------
+# 日記：沿用 notes / note_claims / claim_refs，另以 claim_message_refs 關聯聊天訊息
+# ---------------------------------------------------------------------
+
+def db_day_memories(db_path: str | None, user_id: str, day: str):
+    """valid_from 落在該日（沒有 valid_from 則用 recorded_at 日期）且未被『理解錯誤』更正的記憶。"""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT m.* FROM memories AS m
+               INNER JOIN users AS u ON u.id = m.user_id
+               WHERE m.user_id = ? AND u.is_active = 1 AND m.status != 'corrected'
+                 AND substr(COALESCE(m.valid_from, m.recorded_at), 1, 10) = ?
+               ORDER BY m.recorded_at, m.id""",
+            (user_id, day),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_user_messages_by_date_prefix(db_path: str | None, user_id: str, prefixes: list[str]):
+    """sent_at 前 10 碼落在 prefixes 的使用者訊息（呼叫端再依時區精確篩選）。"""
+    marks = ",".join("?" for _ in prefixes)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"""SELECT m.id, m.text, m.sent_at FROM messages AS m
+                INNER JOIN users AS u ON u.id = m.user_id
+                WHERE m.user_id = ? AND m.role = 'user' AND u.is_active = 1
+                  AND substr(m.sent_at, 1, 10) IN ({marks})
+                ORDER BY m.sent_at, m.id""",
+            (user_id, *prefixes),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_user_message_times(db_path: str | None, user_id: str):
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT m.sent_at FROM messages AS m
+               INNER JOIN users AS u ON u.id = m.user_id
+               WHERE m.user_id = ? AND m.role = 'user' AND u.is_active = 1""",
+            (user_id,),
+        ).fetchall()
+        return [r["sent_at"] for r in rows]
+
+
+def db_get_memories_by_ids(db_path: str | None, user_id: str, ids: list[str]):
+    if not ids:
+        return []
+    marks = ",".join("?" for _ in ids)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM memories WHERE user_id = ? AND id IN ({marks})", (user_id, *ids)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_get_messages_by_ids(db_path: str | None, user_id: str, ids: list[str]):
+    if not ids:
+        return []
+    marks = ",".join("?" for _ in ids)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT id, role, text, sent_at FROM messages WHERE user_id = ? AND id IN ({marks})",
+            (user_id, *ids),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_get_diary(db_path: str | None, user_id: str, entry_date: str):
+    """回傳 {entry, note, claims[{..., memory_ids, message_ids}]}；沒有則回傳 None。"""
+    with get_connection(db_path) as conn:
+        entry = conn.execute(
+            """SELECT d.* FROM diary_entries AS d
+               INNER JOIN users AS u ON u.id = d.user_id
+               WHERE d.user_id = ? AND d.entry_date = ? AND u.is_active = 1""",
+            (user_id, entry_date),
+        ).fetchone()
+        if not entry:
+            return None
+        note = conn.execute(
+            "SELECT * FROM notes WHERE user_id = ? AND note_id = ?", (user_id, entry["note_id"])
+        ).fetchone()
+        claims = [dict(r) for r in conn.execute(
+            """SELECT * FROM note_claims WHERE user_id = ? AND note_id = ?
+               ORDER BY paragraph_no, sentence_no""", (user_id, entry["note_id"])).fetchall()]
+        for c in claims:
+            c["memory_ids"] = [r["memory_id"] for r in conn.execute(
+                "SELECT memory_id FROM claim_refs WHERE user_id = ? AND claim_id = ? ORDER BY memory_id",
+                (user_id, c["claim_id"])).fetchall()]
+            c["message_ids"] = [r["message_id"] for r in conn.execute(
+                "SELECT message_id FROM claim_message_refs WHERE user_id = ? AND claim_id = ? ORDER BY message_id",
+                (user_id, c["claim_id"])).fetchall()]
+        return {"entry": dict(entry), "note": dict(note), "claims": claims}
+
+
+def db_list_diary_entries(db_path: str | None, user_id: str):
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """SELECT d.entry_date, d.generated_at, d.revision FROM diary_entries AS d
+               INNER JOIN users AS u ON u.id = d.user_id
+               WHERE d.user_id = ? AND u.is_active = 1 ORDER BY d.entry_date DESC""",
+            (user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_save_diary(db_path: str | None, user_id: str, entry_date: str, title: str,
+                  paragraphs: list[list[dict]], meta: dict) -> dict:
+    """單一交易寫入（或整篇取代）某一天的日記；失敗時舊日記保持不變。
+
+    paragraphs：[[{"text", "memory_ids": [...], "message_ids": [...]}, ...], ...]
+    每個句子必須至少有一個來源（記憶或聊天），否則拒絕寫入。
+    meta：source_hash, memory_count, message_count, generator, dropped_sentences, generated_at
+    """
+    for para in paragraphs:
+        for s in para:
+            if not s["text"].strip() or not (s.get("memory_ids") or s.get("message_ids")):
+                raise ValueError("日記的每一句都必須關聯至少一則記憶或聊天。")
+    note_id = f"DIARY_{entry_date}"
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            prev = conn.execute(
+                "SELECT revision FROM diary_entries WHERE user_id = ? AND entry_date = ?",
+                (user_id, entry_date),
+            ).fetchone()
+            revision = (prev["revision"] + 1) if prev else 1
+            conn.execute("DELETE FROM notes WHERE user_id = ? AND note_id = ?", (user_id, note_id))
+            conn.execute(
+                "INSERT INTO notes (note_id, user_id, topic_id, title, event_date) VALUES (?, ?, 'DIARY', ?, ?)",
+                (note_id, user_id, title, entry_date),
+            )
+            for p_no, para in enumerate(paragraphs, 1):
+                for s_no, s in enumerate(para, 1):
+                    claim_id = f"DC_{entry_date}_{p_no}_{s_no}"
+                    conn.execute(
+                        """INSERT INTO note_claims
+                           (claim_id, user_id, note_id, paragraph_no, sentence_no, sentence, version)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (claim_id, user_id, note_id, p_no, s_no, s["text"], revision),
+                    )
+                    for mid in s.get("memory_ids", []):
+                        conn.execute("INSERT OR IGNORE INTO claim_refs (user_id, claim_id, memory_id) VALUES (?, ?, ?)",
+                                     (user_id, claim_id, mid))
+                    for mid in s.get("message_ids", []):
+                        conn.execute("INSERT OR IGNORE INTO claim_message_refs (user_id, claim_id, message_id) VALUES (?, ?, ?)",
+                                     (user_id, claim_id, mid))
+            conn.execute(
+                """INSERT INTO diary_entries
+                   (user_id, entry_date, note_id, source_hash, memory_count, message_count,
+                    revision, generator, dropped_sentences, generated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, entry_date, note_id, meta["source_hash"], meta["memory_count"],
+                 meta["message_count"], revision, meta["generator"], meta["dropped_sentences"],
+                 meta["generated_at"]),
+            )
+            conn.commit()
+            return {"note_id": note_id, "revision": revision}
+        except Exception:
+            conn.rollback()
+            raise

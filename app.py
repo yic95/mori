@@ -13,6 +13,8 @@
 - POST /notes/organize        -> 整理本次聊天範圍並累積至主題筆記
 - POST /corrections/preview   -> 選取筆記句子提出修正，產生原因判讀、有效期間與前後差異預覽
 - POST /corrections/confirm   -> 帶入 preview_id 與 request_id，於同一短交易原子提交更新
+- GET  /api/diary?date=YYYY-MM-DD -> 需登入；讀取日記（延後生成，來源有變動才重新生成）
+- GET  /api/diary/dates        -> 需登入；有日記或有對話的日期
 - POST /api/memory/extract     -> 需登入；擷取尚未處理的訊息並保守合併進長期記憶
 - GET  /api/memory/reviews     -> 需登入；列出待使用者確認的項目（不確定的資訊、疑似更新）
 - POST /api/memory/reviews/resolve -> 需登入；回覆待確認項目（accept/replace/keep_both/reject）
@@ -28,11 +30,13 @@ import threading
 from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from backend.chat import load_messages, save_chat_turn
+# from backend.gemini_chat import GeminiChatError
 from backend.model_router import ModelRouter, GeminiChatError
 from backend.agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
+from backend.diary import DiaryError, list_dates, read_diary
 from backend.memory_pipeline import (PipelineUnavailable, list_open_reviews, process_due_users,
                                      reindex_embeddings, resolve_review, run_extraction_batch)
 try:  # 擷取模組需要 pydantic；未安裝時伺服器仍可啟動，只有 /api/extract 不可用
@@ -84,6 +88,17 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _guarded(self, fn):
+        """GET 路由的錯誤處理（do_POST 有自己的 try/except）；錯誤訊息只含可公開內容。"""
+        try:
+            self._send_json(fn())
+        except (DiaryError, GeminiChatError) as e:
+            self._send_json({"status": "error", "message": str(e)}, status=e.status)
+        except ValueError as e:
+            self._send_json({"status": "error", "message": str(e)}, status=400)
+        except Exception:
+            self._send_json({"status": "error", "message": "伺服器處理失敗。請檢查終端機與後端設定。"}, status=500)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
@@ -116,6 +131,20 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/tools":
             self._send_json({"status": "ok", "tools": AGENT_TOOL_DEFINITIONS})
+            return
+
+        if parsed.path == "/api/diary":
+            # 讀取即延後生成：先擷取記憶，再視需要生成或重新生成（沒有變動就直接回傳已存的日記）。
+            router = self.server.model_router
+            day = (parse_qs(parsed.query).get("date") or [None])[0]
+            self._guarded(lambda: read_diary(
+                db_path, user["id"], day,
+                complete=None if router.provider == "mock" else router.complete))
+            return
+
+        if parsed.path == "/api/diary/dates":
+            month = (parse_qs(parsed.query).get("month") or [None])[0]
+            self._guarded(lambda: {"status": "ok", "dates": list_dates(db_path, user["id"], month)})
             return
 
         if parsed.path == "/api/memory/reviews":
@@ -287,7 +316,7 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": f"Unknown endpoint {parsed.path}"}, status=404)
-        except (ExtractionError, PipelineUnavailable) as e:
+        except (ExtractionError, PipelineUnavailable, DiaryError) as e:
             self._send_json({"status": "error", "message": str(e)}, status=e.status)
         except GeminiChatError as e:
             self._send_json({"status": "error", "message": str(e)}, status=e.status)

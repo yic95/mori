@@ -37,7 +37,12 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
     def _extra_kwargs(self) -> dict[str, Any]:
         return {}
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None):
+    def _output_limit_kwargs(self, limit: int) -> dict[str, Any]:
+        """單次呼叫指定輸出上限；預設不傳（各供應商參數名稱不同），由子類別覆寫。"""
+        return {}
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             max_output_tokens: int | None = None):
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -48,6 +53,8 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
             kwargs["tool_choice"] = "auto"
         # 預設不傳供應商不一定支援的額外參數；需要的供應商由子類別的 _extra_kwargs 提供。
         kwargs.update(self._extra_kwargs())
+        if max_output_tokens:
+            kwargs.update(self._output_limit_kwargs(max_output_tokens))
         try:
             return self.client.chat.completions.create(**kwargs)
         except Exception as exc:
@@ -87,6 +94,9 @@ class GroqAdapter(OpenAICompatibleAdapter):
 
     def __init__(self, model: str, **kwargs):
         super().__init__("groq", model, **kwargs)
+
+    def _output_limit_kwargs(self, limit: int) -> dict[str, Any]:
+        return {"max_completion_tokens": limit}
 
     def _extra_kwargs(self) -> dict[str, Any]:
         """降低 token 用量：gpt-oss 預設用低推理強度，並限制輸出上限。

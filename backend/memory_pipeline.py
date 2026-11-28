@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
@@ -48,8 +49,18 @@ _GREETING = re.compile(
 
 RESOLVE_ACTIONS = {
     "uncertain": {"accept": "accepted", "reject": "rejected"},
-    "update_suspect": {"replace": "replaced", "keep_both": "kept_both", "reject": "rejected"},
+    # replace＝狀態改變（舊版轉為歷史，過去的內容不變）；correct＝理解錯誤（舊版作廢，新版沿用原日期）
+    "update_suspect": {"replace": "replaced", "correct": "corrected",
+                       "keep_both": "kept_both", "reject": "rejected"},
 }
+
+_user_locks: dict[str, threading.Lock] = {}
+_user_locks_guard = threading.Lock()
+
+
+def _lock_for(user_id: str) -> threading.Lock:
+    with _user_locks_guard:
+        return _user_locks.setdefault(user_id, threading.Lock())
 
 
 class PipelineUnavailable(Exception):
@@ -82,9 +93,9 @@ def resolve_valid_from(time_expression: str | None, sent_at: str) -> str:
     只處理「今天／昨天／前天／明天／後天」、YYYY-MM-DD、M月D日；
     其他說法（例如「下週三」）無法確定日期，退回訊息送出當天。
     """
-    sent = datetime.fromisoformat(sent_at)
-    if sent.tzinfo is None:
-        sent = sent.replace(tzinfo=timezone.utc)
+    sent = datetime.fromisoformat(sent_at.replace(" ", "T"))
+    if sent.tzinfo is None:  # 沒有時區的時間戳（更正流程寫入）視為台北時間
+        sent = sent.replace(tzinfo=TZ)
     base = sent.astimezone(TZ).date()
     expr = (time_expression or "").strip()
     if not expr:
@@ -241,7 +252,16 @@ def _chunks(messages: list[dict]) -> Iterable[list[dict]]:
 
 def run_extraction_batch(db_path: str, user_id: str, *,
                          extractor: Callable[[str], Any] | None = None) -> dict:
-    """處理一位使用者所有未擷取的訊息，回傳統計。擷取失敗時停止並保留未處理的訊息。"""
+    """處理一位使用者所有未擷取的訊息，回傳統計。擷取失敗時停止並保留未處理的訊息。
+
+    同一使用者同時只會有一個批次在跑（背景掃描與手動、日記讀取可能同時觸發）。
+    """
+    with _lock_for(user_id):
+        return _run_extraction_batch(db_path, user_id, extractor)
+
+
+def _run_extraction_batch(db_path: str, user_id: str,
+                          extractor: Callable[[str], Any] | None) -> dict:
     summary = {"pending": 0, "skipped": 0, "processed": 0, "facts": 0, "stored": 0,
                "duplicates": 0, "reviews": 0, "discarded": 0, "error": None}
     pending = db_pending_user_messages(db_path, user_id)
@@ -250,8 +270,12 @@ def run_extraction_batch(db_path: str, user_id: str, *,
         return summary
 
     now_iso = _now().isoformat()
-    todo = [m for m in pending if should_extract(m["text"])]
-    skipped = [m for m in pending if not should_extract(m["text"])]
+    # 更正流程（U_CORR_）自動寫入的訊息是系統產生的，不當作使用者新說的話擷取。
+    def wanted(m: dict) -> bool:
+        return not m["id"].startswith("U_CORR_") and should_extract(m["text"])
+
+    todo = [m for m in pending if wanted(m)]
+    skipped = [m for m in pending if not wanted(m)]
     if skipped:
         db_mark_messages_extracted(db_path, user_id, [(m["id"], "skipped", 0) for m in skipped], now_iso)
         summary["skipped"] = len(skipped)
@@ -345,10 +369,11 @@ def resolve_review(db_path: str, user_id: str, review_id: str, action: str) -> d
         memory = _new_memory(cand)
         db_store_memory(db_path, user_id, memory, make_search_record(memory), _sources(cand))
         result["memory_id"] = memory["id"]
-    elif action == "replace":
+    elif action in ("replace", "correct"):
         memory = _new_memory(cand)
-        db_replace_memory_version(db_path, user_id, review["existing_memory_id"], memory,
-                                  make_search_record(memory), _sources(cand))
+        db_replace_memory_version(
+            db_path, user_id, review["existing_memory_id"], memory, make_search_record(memory),
+            _sources(cand), mode="correct" if action == "correct" else "successor")
         result["memory_id"] = memory["id"]
 
     db_resolve_review(db_path, user_id, review_id, allowed[action], _now().isoformat())

@@ -266,7 +266,7 @@ class TestReviewResolution(PipelineBase):
         with self.assertRaises(ValueError):
             mp.resolve_review(self.db, "U2", rid, "reject")      # 他人的項目
         reviews = mp.list_open_reviews(self.db, self.uid)
-        self.assertEqual(reviews[0]["actions"], ["keep_both", "reject", "replace"])
+        self.assertEqual(reviews[0]["actions"], ["correct", "keep_both", "reject", "replace"])
         self.assertEqual(reviews[0]["existing"]["value"], "美式咖啡")
 
 
