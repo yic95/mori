@@ -125,7 +125,7 @@ def create_correction_preview(
                 "decision": "rewrite",
                 "before_sentence": row["sentence"],
                 "after_sentence": after_sent,
-                "note": "選取目標句" if is_selected else "D 組透過 claim_refs 直接引用同步更新",
+                "note": "選取目標句" if is_selected else "D 組透過 claim_sources 直接引用同步更新",
             })
 
     preview_id = "PRV_" + uuid.uuid4().hex[:8].upper()

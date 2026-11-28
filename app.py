@@ -16,6 +16,7 @@
 - GET  /api/diary?date=YYYY-MM-DD -> 需登入；讀取日記（延後生成，來源有變動才重新生成）
 - GET  /api/diary/dates        -> 需登入；有日記或有對話的日期
 - POST /api/memory/extract     -> 需登入；擷取尚未處理的訊息並保守合併進長期記憶
+- GET  /api/memories          -> 需登入；列出目前帳號的所有記憶版本與聊天來源（測試用）
 - GET  /api/memory/reviews     -> 需登入；列出待使用者確認的項目（不確定的資訊、疑似更新）
 - POST /api/memory/reviews/resolve -> 需登入；回覆待確認項目（accept/replace/keep_both/reject）
 - POST /api/memory/reindex     -> 需登入；切換 embedding 模型後重建本帳號記憶的向量
@@ -46,7 +47,7 @@ except ImportError:
 
     class ExtractionError(Exception):
         status = 503
-from backend.database import DEFAULT_DB_PATH, init_db, export_snapshot
+from backend.database import DEFAULT_DB_PATH, init_db, export_snapshot, db_list_memories
 from backend.retrieval import hybrid_search
 from backend.services import import_case_to_db, create_correction_preview, confirm_correction_commit
 from backend.auth import (register_user, create_session, get_user_for_token,
@@ -145,6 +146,12 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/diary/dates":
             month = (parse_qs(parsed.query).get("month") or [None])[0]
             self._guarded(lambda: {"status": "ok", "dates": list_dates(db_path, user["id"], month)})
+            return
+
+        if parsed.path == "/api/memories":
+            # 測試／除錯用：回傳登入者的全部記憶版本與其聊天來源。
+            memories = db_list_memories(db_path, user["id"])
+            self._send_json({"status": "ok", "count": len(memories), "memories": memories})
             return
 
         if parsed.path == "/api/memory/reviews":

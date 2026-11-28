@@ -453,7 +453,9 @@ python app.py --chat-mode groq --embedding ollama --auto-extract
 
 ## 日記
 
-沿用 `notes`／`note_claims`／`claim_refs`：每天一篇（`topic_id='DIARY'`），每個句子是一筆 claim；新增 `claim_message_refs` 讓句子也能指向聊天訊息，`diary_entries` 記錄來源指紋與版本。
+日記與一般筆記共用 `notes`／`note_claims`。句子來源統一存於 `claim_sources`，以 `memory_id` 或 `message_id` 表示記憶／聊天來源；日記的來源指紋、統計、版本與生成資訊直接存於 `notes`，不再另設 `diary_entries`。
+
+> 此版資料表結構有破壞性變更，未提供舊資料庫遷移；發佈包不附帶舊的 `data/mori.db`。使用既有環境時，請先自行備份，再移除舊資料庫讓程式重新初始化。
 
 ```
 GET /api/diary?date=2026-11-26   # 省略 date 為今天（台北時區）；不可讀未來日期
@@ -486,3 +488,10 @@ GET /api/diary/dates?month=2026-11
 - 背景記憶變動不會觸發重新生成。
 - 日記的句子目前不能直接編輯（要改請更正記憶）；既有的 `/corrections/*` 流程可以改寫句子，但之後讀取時會因來源指紋改變而重新生成。
 - 前端尚未提供日記介面。
+
+
+### 測試用：列出所有記憶
+
+登入後呼叫 `GET /api/memories`，會回傳目前帳號的全部記憶版本（包含 current、historical、corrected），並在每筆記憶的 `sources` 附上來源聊天訊息 ID、原文引用、訊息內容與時間。此端點只讀取登入者自己的資料，不接受 user_id 參數。
+
+回應格式：`{ "status": "ok", "count": 1, "memories": [...] }`。

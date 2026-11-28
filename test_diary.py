@@ -62,7 +62,32 @@ class TestReadAndLazyGeneration(DiaryBase):
     def test_empty_day_creates_nothing(self):
         out = self.read()
         self.assertEqual(out["state"], "empty")
-        self.assertEqual(self.rows("SELECT * FROM diary_entries"), [])
+        self.assertEqual(self.rows("SELECT * FROM notes WHERE topic_id = 'DIARY'"), [])
+
+    def test_diary_and_notes_share_one_source_schema(self):
+        message_id = self.extract_day("我喜歡美式咖啡", [fact()])
+        memory_id = self.memories()[0]["id"]
+        db_save_diary(self.db, self.uid, D, "測試日記", [[{
+            "text": "今天喝了美式咖啡。", "memory_ids": [memory_id], "message_ids": [message_id]
+        }]], {
+            "source_hash": "test-hash", "memory_count": 1, "message_count": 1,
+            "generator": "test", "dropped_sentences": 0,
+            "generated_at": NOW.isoformat(),
+        })
+        tables = {r["name"] for r in self.rows("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertIn("notes", tables)
+        self.assertIn("note_claims", tables)
+        self.assertIn("claim_sources", tables)
+        self.assertNotIn("claim_refs", tables)
+        self.assertNotIn("claim_message_refs", tables)
+        self.assertNotIn("diary_entries", tables)
+        sources = self.rows("SELECT memory_id, message_id FROM claim_sources")
+        self.assertTrue(any(r["memory_id"] for r in sources))
+        self.assertTrue(any(r["message_id"] for r in sources))
+        note = self.rows("SELECT source_hash, revision, generated_at FROM notes WHERE topic_id='DIARY'")[0]
+        self.assertTrue(note["source_hash"])
+        self.assertEqual(note["revision"], 1)
+        self.assertTrue(note["generated_at"])
 
     def test_generates_on_first_read_and_every_sentence_has_a_source(self):
         mid = self.extract_day("我喜歡美式咖啡", [fact()])
@@ -76,8 +101,7 @@ class TestReadAndLazyGeneration(DiaryBase):
         self.assertEqual(sentences[0]["memories"][0]["value"], "美式咖啡")
         # 資料庫層級：沒有任何無來源的句子
         orphans = self.rows("""SELECT claim_id FROM note_claims WHERE claim_id NOT IN
-                               (SELECT claim_id FROM claim_refs) AND claim_id NOT IN
-                               (SELECT claim_id FROM claim_message_refs)""")
+                               (SELECT claim_id FROM claim_sources)""")
         self.assertEqual(orphans, [])
 
     def test_pending_messages_are_extracted_before_generating(self):
@@ -104,7 +128,7 @@ class TestReadAndLazyGeneration(DiaryBase):
     def test_greeting_only_day_has_no_diary(self):
         self.say("你好"); self.say("謝謝")
         self.assertEqual(self.read()["state"], "empty")
-        self.assertEqual(self.rows("SELECT * FROM diary_entries"), [])
+        self.assertEqual(self.rows("SELECT * FROM notes WHERE topic_id = 'DIARY'"), [])
 
     def test_day_uses_taipei_timezone(self):
         self.extract_day("我喜歡美式咖啡", [fact()], sent_at="2026-11-26T20:00:00+00:00")  # 台北 11/27 04:00
@@ -182,7 +206,7 @@ class TestExtractionFirst(DiaryBase):
             self.read(extractor=FakeExtractor(error=StatusError("服務忙碌")))
         self.assertEqual(ctx.exception.status, 503)
         self.assertIn("服務忙碌", str(ctx.exception))
-        self.assertEqual(self.rows("SELECT * FROM diary_entries"), [])
+        self.assertEqual(self.rows("SELECT * FROM notes WHERE topic_id = 'DIARY'"), [])
 
     def test_extraction_failure_with_existing_diary_keeps_it_and_warns_then_recovers(self):
         self.extract_day("我喜歡美式咖啡", [fact()])
@@ -216,7 +240,7 @@ class TestSentenceSources(DiaryBase):
         self.assertEqual([s["text"] for s in sentences], ["我今天喝了咖啡。"])
         self.assertEqual(len(sentences[0]["memories"]), 1)
         self.assertEqual(sentences[0]["messages"][0]["id"], self.mid)
-        self.assertEqual(self.rows("SELECT dropped_sentences FROM diary_entries")[0]["dropped_sentences"], 3)
+        self.assertEqual(self.rows("SELECT dropped_sentences FROM notes WHERE topic_id = 'DIARY'")[0]["dropped_sentences"], 3)
 
     def test_invalid_json_is_retried_once(self):
         complete = FakeComplete("這不是 JSON", "```json\n" + diary_json(("今天的重點。", ["M1"])) + "\n```")
@@ -230,7 +254,7 @@ class TestSentenceSources(DiaryBase):
         bad = FakeComplete(diary_json(("全部都沒有來源。", [])))
         with self.assertRaises(DiaryError):
             self.read(complete=bad)
-        self.assertEqual(self.rows("SELECT revision FROM diary_entries")[0]["revision"], 1)
+        self.assertEqual(self.rows("SELECT revision FROM notes WHERE topic_id = 'DIARY'")[0]["revision"], 1)
         self.assertEqual(self.rows("SELECT sentence FROM note_claims")[0]["sentence"], "今天的重點。")
         out = self.read(complete=good)  # 下次讀取仍會補生成
         self.assertEqual(out["state"], "regenerated")
