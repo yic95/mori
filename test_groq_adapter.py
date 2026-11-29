@@ -136,7 +136,8 @@ class TestTokenSaving(unittest.TestCase):
     def test_history_is_trimmed(self):
         history = [{"role": "user" if i % 2 == 0 else "assistant", "text": f"{i}" + "字" * 3000} for i in range(20)]
         msgs = ModelRouter._messages(history, "新問題")
-        self.assertEqual(len(msgs), 1 + ModelRouter.HISTORY_MESSAGES + 1)
+        # system、近期歷史、本次使用者訊息，以及最後附加的「現在時間」系統訊息
+        self.assertEqual(len(msgs), 1 + ModelRouter.HISTORY_MESSAGES + 1 + 1)
         self.assertTrue(all(len(m["content"]) <= ModelRouter.HISTORY_MAX_CHARS for m in msgs[1:-1]))
         self.assertTrue(msgs[1]["content"].startswith("14"))  # 保留最近 6 則
 

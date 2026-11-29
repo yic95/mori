@@ -151,7 +151,7 @@ class _Scripted:
         last_tool = next((m for m in reversed(messages) if m.get("role") == "tool"), None)
         if last_tool:
             return resp(f"結果：{last_tool['content']}")
-        user = messages[-1]["content"]
+        user = next(m["content"] for m in reversed(messages) if m.get("role") == "user")
         if self.lazy or "你好" in user:
             return resp("你好！")
         if "計算機" in user:

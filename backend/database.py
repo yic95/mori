@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS notes (
     generator TEXT,
     dropped_sentences INTEGER NOT NULL DEFAULT 0,
     generated_at TEXT,
+    user_edited_at TEXT,
     PRIMARY KEY (note_id, user_id),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -355,6 +356,8 @@ def _ensure_added_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memories ADD COLUMN temporal_scope TEXT NOT NULL DEFAULT '未知'")
     if "quote" not in _columns(conn, "memory_sources"):
         conn.execute("ALTER TABLE memory_sources ADD COLUMN quote TEXT")
+    if "user_edited_at" not in _columns(conn, "notes"):
+        conn.execute("ALTER TABLE notes ADD COLUMN user_edited_at TEXT")
 
 
 def _migrate_reviews_check(conn: sqlite3.Connection) -> None:
@@ -1313,7 +1316,7 @@ def db_get_diary(db_path: str | None, user_id: str, entry_date: str):
             claim["message_ids"] = sorted(r["message_id"] for r in sources if r["message_id"])
         entry = {
             "user_id": user_id, "entry_date": entry_date, "note_id": note_id,
-            **{k: note[k] for k in ("source_hash", "memory_count", "message_count", "revision", "generator", "dropped_sentences", "generated_at")}
+            **{k: note[k] for k in ("source_hash", "memory_count", "message_count", "revision", "generator", "dropped_sentences", "generated_at", "user_edited_at")}
         }
         return {"entry": entry, "note": dict(note), "claims": claims}
 
@@ -1362,6 +1365,156 @@ def db_save_diary(db_path: str | None, user_id: str, entry_date: str, title: str
                         conn.execute("INSERT OR IGNORE INTO claim_sources (user_id,claim_id,message_id) VALUES (?,?,?)", (user_id,claim_id,message_id))
             conn.commit()
             return {"note_id": note_id, "revision": revision}
+        except Exception:
+            conn.rollback()
+            raise
+
+
+# ---------------------------------------------------------------------
+# 使用者手動修改日記段落：同一個交易內同步記憶、改寫句子、保存歷史版本
+# ---------------------------------------------------------------------
+
+class DiaryConflict(Exception):
+    """日記或記憶在規劃修改之後被其他操作更動；呼叫端應請使用者重新載入。"""
+
+
+def db_claims_citing_memories(db_path: str | None, user_id: str, note_id: str,
+                              memory_ids: list[str]) -> list[dict]:
+    """某篇筆記中，引用了指定記憶的句子（用來標記『記憶更正後需要檢查的句子』）。"""
+    if not memory_ids:
+        return []
+    marks = ",".join("?" for _ in memory_ids)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"""SELECT nc.claim_id, nc.paragraph_no, nc.sentence_no, nc.sentence, cs.memory_id
+                FROM claim_sources AS cs
+                INNER JOIN note_claims AS nc ON nc.claim_id = cs.claim_id AND nc.user_id = cs.user_id
+                WHERE cs.user_id = ? AND nc.note_id = ? AND cs.memory_id IN ({marks})
+                ORDER BY nc.paragraph_no, nc.sentence_no""",
+            (user_id, note_id, *memory_ids),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def _insert_memory_rows(conn: sqlite3.Connection, user_id: str, memory: dict,
+                        search_record: dict, source: dict | None) -> None:
+    conn.execute(
+        """INSERT INTO memories (
+           id, user_id, logical_id, version, topic_id, subject_id,
+           event_id, relation, value, modality, status, valid_from,
+           valid_to, recorded_at, temporal_scope
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'current', ?, NULL, ?, ?)""",
+        (memory["id"], user_id, memory["logical_id"], memory.get("version", 1), memory["topic_id"],
+         memory["subject_id"], memory["event_id"], memory["relation"], memory["value"],
+         memory["modality"], memory["valid_from"], memory["recorded_at"],
+         memory.get("temporal_scope", "未知")),
+    )
+    conn.execute(
+        """INSERT INTO memory_search (
+           user_id, memory_id, search_text, text_hash, tokens_json,
+           vector_json, embedding_model, dimension, prep_version
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (user_id, memory["id"], search_record["search_text"], search_record["text_hash"],
+         search_record["tokens_json"], search_record["vector_json"],
+         search_record["embedding_model"], search_record["dimension"], search_record["prep_version"]),
+    )
+    if source:
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_sources (user_id, memory_id, message_id, quote) VALUES (?, ?, ?, ?)",
+            (user_id, memory["id"], source["message_id"], source.get("quote")),
+        )
+
+
+def db_apply_diary_edit(db_path: str | None, user_id: str, plan: dict) -> dict:
+    """單一交易套用一次日記段落修改；任何一步失敗都完整回復（日記、記憶、歷史都不變）。
+
+    plan 由 diary_edit 規劃：
+      note_id, entry_date, paragraph_no, base_revision, old_texts（規劃時看到的原句，用來偵測衝突）,
+      sentences[{text, memory_ids, message_ids}]（修改後該段落的所有句子，每句至少一個來源）,
+      message（系統訊息，供新記憶當來源；可為 None）, corrections[{old_id, memory, search_record, quote}],
+      additions[{memory, search_record, quote}], duplicates[{memory_id, quote}], reviews[...],
+      source_hash, memory_count, history{before, after}, edited_at
+    """
+    for s in plan["sentences"]:
+        if not s["text"].strip() or not (s.get("memory_ids") or s.get("message_ids")):
+            raise ValueError("日記的每一句都必須關聯至少一則記憶或聊天。")
+    note_id, p_no, date = plan["note_id"], plan["paragraph_no"], plan["entry_date"]
+    msg = plan.get("message")
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            note = conn.execute(
+                "SELECT revision FROM notes WHERE user_id = ? AND note_id = ? AND topic_id = 'DIARY'",
+                (user_id, note_id)).fetchone()
+            if not note:
+                raise DiaryConflict("找不到這天的日記。")
+            if plan.get("base_revision") is not None and plan["base_revision"] != note["revision"]:
+                raise DiaryConflict("日記已被更新，請重新載入後再修改。")
+            current = [r["sentence"] for r in conn.execute(
+                "SELECT sentence FROM note_claims WHERE user_id = ? AND note_id = ? AND paragraph_no = ? "
+                "ORDER BY sentence_no", (user_id, note_id, p_no)).fetchall()]
+            if current != plan["old_texts"]:
+                raise DiaryConflict("這個段落已被更新，請重新載入後再修改。")
+
+            if msg:
+                conn.execute("INSERT OR IGNORE INTO conversations (id, user_id, started_at) VALUES (?, ?, ?)",
+                             (msg["session_id"], user_id, msg["sent_at"]))
+                conn.execute("INSERT INTO messages (id, user_id, session_id, role, text, sent_at) "
+                             "VALUES (?, ?, ?, 'user', ?, ?)",
+                             (msg["id"], user_id, msg["session_id"], msg["text"], msg["sent_at"]))
+                conn.execute("INSERT INTO extraction_state (user_id, message_id, status, facts_found, processed_at) "
+                             "VALUES (?, ?, 'skipped', 0, ?)", (user_id, msg["id"], plan["edited_at"]))
+            source = lambda q: {"message_id": msg["id"], "quote": q} if msg else None  # noqa: E731
+
+            for c in plan["corrections"]:  # 理解錯誤：舊版作廢，新版沿用原本的 valid_from
+                old = conn.execute("SELECT version, logical_id FROM memories WHERE user_id = ? AND id = ? "
+                                   "AND status = 'current'", (user_id, c["old_id"])).fetchone()
+                if not old:
+                    raise DiaryConflict("要更正的記憶已被其他操作更動，請重新載入後再修改。")
+                conn.execute("UPDATE memories SET status = 'corrected' WHERE user_id = ? AND id = ?",
+                             (user_id, c["old_id"]))
+                _insert_memory_rows(conn, user_id, {**c["memory"], "logical_id": old["logical_id"],
+                                                    "version": old["version"] + 1},
+                                    c["search_record"], source(c["quote"]))
+            for a in plan["additions"]:
+                _insert_memory_rows(conn, user_id, a["memory"], a["search_record"], source(a["quote"]))
+            for d in plan["duplicates"]:
+                conn.execute("INSERT OR IGNORE INTO memory_sources (user_id, memory_id, message_id, quote) "
+                             "VALUES (?, ?, ?, ?)", (user_id, d["memory_id"], msg["id"], d["quote"]))
+            for r in plan["reviews"]:
+                conn.execute(
+                    """INSERT INTO memory_reviews (id, user_id, kind, status, question, candidate_json,
+                       existing_memory_id, source_message_id, quote, created_at)
+                       VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)""",
+                    (r["id"], user_id, r["kind"], r["question"], r["candidate_json"],
+                     r.get("existing_memory_id"), r.get("source_message_id"), r.get("quote"), r["created_at"]))
+
+            conn.execute("DELETE FROM note_claims WHERE user_id = ? AND note_id = ? AND paragraph_no = ?",
+                         (user_id, note_id, p_no))
+            revision = note["revision"] + 1
+            for s_no, s in enumerate(plan["sentences"], 1):
+                claim_id = f"DC_{date}_{p_no}_{s_no}"
+                conn.execute(
+                    """INSERT INTO note_claims (claim_id, user_id, note_id, paragraph_no, sentence_no, sentence, version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""", (claim_id, user_id, note_id, p_no, s_no, s["text"], revision))
+                for mid in dict.fromkeys(s.get("memory_ids", [])):
+                    conn.execute("INSERT OR IGNORE INTO claim_sources (user_id, claim_id, memory_id) VALUES (?, ?, ?)",
+                                 (user_id, claim_id, mid))
+                for mid in dict.fromkeys(s.get("message_ids", [])):
+                    conn.execute("INSERT OR IGNORE INTO claim_sources (user_id, claim_id, message_id) VALUES (?, ?, ?)",
+                                 (user_id, claim_id, mid))
+            conn.execute(
+                """UPDATE notes SET revision = ?, source_hash = ?, memory_count = ?, user_edited_at = ?
+                   WHERE user_id = ? AND note_id = ?""",
+                (revision, plan["source_hash"], plan["memory_count"], plan["edited_at"], user_id, note_id))
+            conn.execute(
+                "INSERT INTO revisions (user_id, request_id, before_json, after_json, reason, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, plan["history_id"], json.dumps(plan["history"]["before"], ensure_ascii=False),
+                 json.dumps(plan["history"]["after"], ensure_ascii=False),
+                 f"diary_edit:{date}:p{p_no}", plan["edited_at"]))
+            conn.commit()
+            return {"revision": revision, "message_id": msg["id"] if msg else None}
         except Exception:
             conn.rollback()
             raise

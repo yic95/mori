@@ -15,6 +15,7 @@
 - POST /corrections/confirm   -> 帶入 preview_id 與 request_id，於同一短交易原子提交更新
 - GET  /api/diary?date=YYYY-MM-DD -> 需登入；讀取日記（延後生成，來源有變動才重新生成）
 - GET  /api/diary/dates        -> 需登入；有日記或有對話的日期
+- POST /api/diary/edit         -> 需登入；修改日記某一段（date, paragraph, text；選填 preview, base_revision），並視情況同步記憶
 - POST /api/memory/extract     -> 需登入；擷取尚未處理的訊息並保守合併進長期記憶
 - GET  /api/memories          -> 需登入；列出目前帳號的所有記憶版本與聊天來源（測試用）
 - GET  /api/memory/reviews     -> 需登入；列出待使用者確認的項目（不確定的資訊、疑似更新）
@@ -38,6 +39,7 @@ from backend.chat import load_messages, save_chat_turn
 from backend.model_router import ModelRouter, GeminiChatError
 from backend.agent_tools import AGENT_TOOL_DEFINITIONS, execute_agent_tool
 from backend.diary import DiaryError, list_dates, read_diary
+from backend.diary_edit import edit_paragraph
 from backend.memory_pipeline import (PipelineUnavailable, list_open_reviews, process_due_users,
                                      reindex_embeddings, resolve_review, run_extraction_batch)
 try:  # 擷取模組需要 pydantic；未安裝時伺服器仍可啟動，只有 /api/extract 不可用
@@ -242,6 +244,16 @@ class MoriRequestHandler(BaseHTTPRequestHandler):
                     user_id=user["id"],
                 )
                 self._send_json({"status": "ok", "messages": messages})
+                return
+
+            if parsed.path == "/api/diary/edit":
+                # 使用者手動修改日記段落：用字修改不動記憶；理解錯誤會更正記憶；新事實會新增記憶。
+                router = self.server.model_router
+                self._send_json(edit_paragraph(
+                    db_path, user["id"], payload.get("date"), payload.get("paragraph"), payload.get("text"),
+                    complete=None if router.provider == "mock" else router.complete,
+                    preview=bool(payload.get("preview", False)),
+                    base_revision=payload.get("base_revision")))
                 return
 
             if parsed.path == "/api/memory/extract":

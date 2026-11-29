@@ -25,7 +25,8 @@ from .database import (
     db_list_diary_entries, db_save_diary, db_user_message_times,
     db_user_messages_by_date_prefix,
 )
-from .memory_pipeline import PipelineUnavailable, run_extraction_batch, should_extract
+from .memory_pipeline import (SYSTEM_MESSAGE_PREFIXES, PipelineUnavailable, run_extraction_batch,
+                              should_extract)
 
 TZ = ZoneInfo("Asia/Taipei")
 PROMPT_VERSION = "diary-v1"
@@ -103,7 +104,7 @@ def build_context(db_path: str, user_id: str, day: date) -> dict:
     memories = db_day_memories(db_path, user_id, day.isoformat())
     prefixes = [(day + timedelta(days=d)).isoformat() for d in (-1, 0, 1)]
     messages = [m for m in db_user_messages_by_date_prefix(db_path, user_id, prefixes)
-                if local_date(m["sent_at"]) == day and not m["id"].startswith("U_CORR_")
+                if local_date(m["sent_at"]) == day and not m["id"].startswith(SYSTEM_MESSAGE_PREFIXES)
                 and should_extract(m["text"])]  # 問候與過短訊息不是日記材料
     omitted = max(0, len(messages) - MAX_CHAT_LINES)
     messages = messages[:MAX_CHAT_LINES]
@@ -161,7 +162,8 @@ def build_user_prompt(ctx: dict) -> str:
     return "\n".join(lines)
 
 
-def _parse_json(raw: str) -> dict:
+def parse_json_object(raw: str) -> dict:
+    """從模型輸出取出 JSON 物件（容忍 ```json 圍欄與前後多餘文字）；格式不對則拋出 DiaryError。"""
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
     try:
         data = json.loads(text)
@@ -173,7 +175,14 @@ def _parse_json(raw: str) -> dict:
             data = json.loads(text[start:end + 1])
         except json.JSONDecodeError:
             raise DiaryError("模型回傳的日記格式不正確。") from None
-    if not isinstance(data, dict) or not isinstance(data.get("paragraphs"), list):
+    if not isinstance(data, dict):
+        raise DiaryError("模型回傳的格式不正確。")
+    return data
+
+
+def _parse_json(raw: str) -> dict:
+    data = parse_json_object(raw)
+    if not isinstance(data.get("paragraphs"), list):
         raise DiaryError("模型回傳的日記格式不正確。")
     return data
 
@@ -264,7 +273,7 @@ def _render(db_path: str, user_id: str, stored: dict, **extra: Any) -> dict:
     return {"status": "ok", "date": entry["entry_date"], "title": stored["note"]["title"],
             "paragraphs": [paragraphs[k] for k in sorted(paragraphs)],
             "generated_at": entry["generated_at"], "revision": entry["revision"],
-            "generator": entry["generator"], **extra}
+            "generator": entry["generator"], "user_edited_at": entry.get("user_edited_at"), **extra}
 
 
 def _extract_first(db_path: str, user_id: str, extractor: Callable[[str], Any] | None) -> dict:
@@ -302,6 +311,11 @@ def read_diary(db_path: str, user_id: str, day_str: str | None = None, *,
         if stored and stored["entry"]["source_hash"] == fp:
             extra = {"warning": f"{extraction['error']} 日記可能尚未包含最新對話。"} if extraction["error"] else {}
             return _render(db_path, user_id, stored, state="cached", extraction=summary, **extra)
+
+        if stored and stored["entry"].get("user_edited_at"):
+            # 使用者手動改寫過：不自動重寫，避免新記憶出現時蓋掉他親手寫的內容。
+            return _render(db_path, user_id, stored, state="cached", extraction=summary, stale=True,
+                           warning="當天出現了新的記憶，但這篇日記已被你手動修改，所以沒有自動重寫。")
 
         if extraction["error"]:  # 記憶尚未擷取完整，不生成也不重生
             if stored:

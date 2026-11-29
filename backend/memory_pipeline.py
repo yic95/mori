@@ -37,6 +37,10 @@ SELF_ALIASES = {"我", "自己", "本人", "我自己", "使用者", "user"}
 STORE_MODALITIES = {"已確定", "意向"}
 REVIEW_MODALITIES = {"不確定", "待確認"}
 
+# 由系統自動寫入的訊息（更正流程、日記修改）：不是使用者在聊天時說的話，
+# 不重新擷取，也不當作日記的聊天材料。
+SYSTEM_MESSAGE_PREFIXES = ("U_CORR_", "U_DIARY_")
+
 BATCH_MAX_CHARS = 1500       # 單次送進擷取模型的文字上限
 MIN_MESSAGE_CHARS = 4        # 少於這個字數的訊息直接略過
 TRIGGER_PENDING = 8          # 累積幾則未處理訊息就觸發
@@ -190,43 +194,60 @@ def _has_open_review(db_path: str, user_id: str, kind: str, cand: dict) -> bool:
     return False
 
 
-def _add_review(db_path: str, user_id: str, kind: str, cand: dict, question: str,
-                existing_memory_id: str | None = None) -> bool:
-    if _has_open_review(db_path, user_id, kind, cand):
-        return False
-    db_insert_review(db_path, user_id, {
+def _review_row(kind: str, cand: dict, question: str, existing_memory_id: str | None = None) -> dict:
+    return {
         "id": "REV_" + uuid.uuid4().hex[:16].upper(), "kind": kind, "question": question,
         "candidate_json": json.dumps(cand, ensure_ascii=False),
         "existing_memory_id": existing_memory_id, "source_message_id": cand["message_id"],
         "quote": cand["quote"], "created_at": _now().isoformat(),
-    })
-    return True
+    }
 
 
-def merge_candidate(db_path: str, user_id: str, cand: dict) -> str:
-    """保守合併一筆候選資料，回傳結果：stored／duplicate／review_uncertain／review_update／review_skipped。"""
+def plan_merge(db_path: str, user_id: str, cand: dict) -> dict:
+    """保守合併的『決策』部分：只讀取資料庫、不寫入，讓呼叫端決定如何（以及是否在同一個交易內）套用。
+
+    outcome：
+      stored         新增記憶（含 memory、search_record）
+      duplicate      與目前有效記憶相同（existing_id）：只需補來源
+      review_uncertain／review_update   需要使用者確認（review）
+      review_skipped 已有相同的待確認項目
+    """
     if cand["modality"] in REVIEW_MODALITIES:
+        if _has_open_review(db_path, user_id, "uncertain", cand):
+            return {"outcome": "review_skipped"}
         question = (f"你提到「{cand['quote']}」，我理解成「{cand['subject_id']}"
                     f"{cand['relation']}：{cand['value']}」。這樣正確嗎？")
-        return "review_uncertain" if _add_review(db_path, user_id, "uncertain", cand, question) \
-            else "review_skipped"
+        return {"outcome": "review_uncertain", "review": _review_row("uncertain", cand, question)}
 
     existing = db_find_current_memories(
         db_path, user_id, cand["subject_id"], cand["event_id"], cand["relation"])
     same = [m for m in existing if _norm(m["value"]) == _norm(cand["value"])]
     if same:
-        db_add_memory_source(db_path, user_id, same[0]["id"], cand["message_id"], cand["quote"])
-        return "duplicate"
+        return {"outcome": "duplicate", "existing_id": same[0]["id"]}
     if existing:
+        if _has_open_review(db_path, user_id, "update_suspect", cand):
+            return {"outcome": "review_skipped"}
         old = existing[-1]
         question = (f"之前記錄的是「{cand['subject_id']}{cand['relation']}：{old['value']}」，"
                     f"你現在說「{cand['quote']}」（{cand['value']}）。要更新成新的嗎？")
-        return "review_update" if _add_review(
-            db_path, user_id, "update_suspect", cand, question, old["id"]) else "review_skipped"
+        return {"outcome": "review_update",
+                "review": _review_row("update_suspect", cand, question, old["id"])}
 
     memory = _new_memory(cand)
-    db_store_memory(db_path, user_id, memory, make_search_record(memory), _sources(cand))
-    return "stored"
+    return {"outcome": "stored", "memory": memory, "search_record": make_search_record(memory)}
+
+
+def merge_candidate(db_path: str, user_id: str, cand: dict) -> str:
+    """保守合併一筆候選資料並立即寫入，回傳結果（同 plan_merge 的 outcome）。"""
+    plan = plan_merge(db_path, user_id, cand)
+    outcome = plan["outcome"]
+    if outcome == "duplicate":
+        db_add_memory_source(db_path, user_id, plan["existing_id"], cand["message_id"], cand["quote"])
+    elif outcome == "stored":
+        db_store_memory(db_path, user_id, plan["memory"], plan["search_record"], _sources(cand))
+    elif "review" in plan:
+        db_insert_review(db_path, user_id, plan["review"])
+    return outcome
 
 
 def _default_extractor() -> Callable[[str], Any]:
@@ -270,9 +291,9 @@ def _run_extraction_batch(db_path: str, user_id: str,
         return summary
 
     now_iso = _now().isoformat()
-    # 更正流程（U_CORR_）自動寫入的訊息是系統產生的，不當作使用者新說的話擷取。
+    # 更正流程、日記修改自動寫入的訊息是系統產生的，不當作使用者新說的話擷取。
     def wanted(m: dict) -> bool:
-        return not m["id"].startswith("U_CORR_") and should_extract(m["text"])
+        return not m["id"].startswith(SYSTEM_MESSAGE_PREFIXES) and should_extract(m["text"])
 
     todo = [m for m in pending if wanted(m)]
     skipped = [m for m in pending if not wanted(m)]
